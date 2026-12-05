@@ -946,3 +946,99 @@ fn the_service_folds_its_log_so_writing_never_stops() {
         );
     }
 }
+
+/// Text for one row of the drop test: about 860 bytes of words from a small
+/// vocabulary mixed with numbered tokens, so the full-text index holds both
+/// long posting lists and a large term dictionary.
+fn guide_text(i: usize) -> String {
+    const WORDS: [&str; 24] = [
+        "reef", "lagoon", "terrace", "temple", "rice", "field", "harbour", "cliff", "sunrise",
+        "market", "village", "dance", "mask", "gamelan", "volcano", "crater", "spring",
+        "garden", "shore", "boat", "path", "forest", "waterfall", "island",
+    ];
+    let mut x = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut text = String::with_capacity(900);
+    while text.len() < 860 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        if x % 5 == 0 {
+            text.push_str(&format!("w{} ", x % 60_000));
+        } else {
+            text.push_str(WORDS[(x % 24) as usize]);
+            text.push(' ');
+        }
+    }
+    text
+}
+
+/// A `DROP TABLE` in service mode folds its own log between its steps.
+///
+/// Before 0.20.1 each drop step committed straight to the store. The store
+/// cannot fold its log while the published view holds a reader slot, and the
+/// service's fold point ran only at a writer-guard commit, which a drop does
+/// not reach until it has finished. A drop that needed more than the
+/// page-WAL's 16 MiB allowance of log -- a large full-text index -- was
+/// refused part-way with `page-WAL managed-byte allowance`, and every retry
+/// was refused the same way, so the table stayed DROPPING for good.
+///
+/// The table here holds 13,000 rows and about 11 MB of text behind a
+/// full-text index. The oracle is the catalog afterwards: the
+/// name is gone and can be created again.
+#[test]
+fn a_drop_table_larger_than_the_wal_allowance_finishes_in_service_mode() {
+    const DROP_ROWS: usize = 13_000;
+    const PER_COMMIT: usize = 50;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db");
+    {
+        let mut db = Database::create(&path, config()).unwrap();
+        use sekejap_lang::SqlDatabase;
+        db.sql(
+            "CREATE TABLE guide (_key TEXT PRIMARY KEY, body TEXT) WITH (index: none, fulltext: [body])",
+            &[],
+        )
+        .unwrap();
+        db.commit().unwrap();
+    }
+    let service = ServiceDatabase::open(&path, config()).unwrap();
+    service.set_publish_interval(Duration::ZERO);
+    let mut text_bytes = 0usize;
+    for batch in 0..DROP_ROWS / PER_COMMIT {
+        let values: Vec<String> = (0..PER_COMMIT)
+            .map(|i| {
+                let row = batch * PER_COMMIT + i;
+                let body = guide_text(row);
+                text_bytes += body.len();
+                format!("('g{row:05}', '{body}')")
+            })
+            .collect();
+        let mut writer = service.writer();
+        writer
+            .sql(&format!("INSERT INTO guide (_key, body) VALUES {}", values.join(", ")), &[])
+            .unwrap_or_else(|e| panic!("insert batch {batch}: {e}"));
+        writer.commit().unwrap_or_else(|e| panic!("commit {batch}: {e}"));
+    }
+    assert!(text_bytes >= 11_000_000, "the fixture holds {text_bytes} bytes of text");
+
+    let started = Instant::now();
+    let mut writer = service.writer();
+    writer
+        .sql("DROP TABLE guide", &[])
+        .unwrap_or_else(|e| panic!("DROP TABLE of {text_bytes} bytes of indexed text: {e}"));
+    writer.commit().unwrap();
+    drop(writer);
+    println!(
+        "dropped {DROP_ROWS} rows, {text_bytes} bytes of indexed text, in service mode: {:?}",
+        started.elapsed()
+    );
+
+    let reader = service.reader();
+    assert_eq!(count_on(&service, &reader, "SELECT name FROM db_tables WHERE name = 'guide'"), 0);
+    drop(reader);
+    let mut writer = service.writer();
+    writer
+        .sql("CREATE TABLE guide (_key TEXT PRIMARY KEY, body TEXT)", &[])
+        .expect("the dropped name is free again");
+    writer.commit().unwrap();
+}

@@ -140,6 +140,17 @@ round trip or on the server's idle poll. A caller that keeps a view of its
 own for a long time holds the fold off, as a long reader holds off SQLite's
 WAL reset. Opening a service folds a log the last run left due.
 
+**Folding inside one statement (0.20.1).** A `DROP TABLE` commits many
+bounded steps inside one statement and does not reach the commit-time fold
+until it returns. Before 0.20.1 a drop that needed more than the 16 MiB
+allowance of log -- a large full-text index -- was refused part-way, and
+every retry was refused the same way. The service now gives the writer a
+fold release (`Database::set_fold_release`): between two committed steps,
+when the log is due, the published view gives its slot back under the same
+rule as at the fold point, and the log folds. Test:
+`dist/tests/service.rs::a_drop_table_larger_than_the_wal_allowance_finishes_in_service_mode`
+(13,000 rows, about 11 MB of indexed text).
+
 **BUILT.** `dist/src/service/mod.rs:142` (`ServiceDatabase`), `:173`
 (`open`), `:209` (`writer`), `:220` (`try_writer`, the named in-process
 refusal), `:249` (`reader`), `:259` (`open_reader`), `:504` (`close`), and

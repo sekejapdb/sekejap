@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.20.1
+
+A fix for service mode. No format change: a 0.20.0 database opens unchanged.
+
+- **`DROP TABLE` of a large table finishes in service mode.** A drop runs as
+  many small committed steps inside one statement. In service mode the log
+  was never folded between those steps, because the published read view
+  holds a reader slot and the service folded only at the end of a writer's
+  commit. A drop that wrote more than the page-WAL's 16 MiB allowance of log
+  -- typically a table with a large full-text index -- was refused part-way
+  with `page-WAL managed-byte allowance`, every retry was refused the same
+  way, and the table stayed DROPPING. The drop now folds the log between its
+  steps. A table left DROPPING by 0.20.0 finishes on the next `DROP TABLE`.
+  Test: 13,000 rows with about 11 MB of indexed text, dropped in service mode.
+
 ## 0.20.0
 
 Relational shapes an application reaches for when the relationship is a

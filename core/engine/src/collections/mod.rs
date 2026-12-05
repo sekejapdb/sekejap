@@ -556,7 +556,16 @@ pub struct Database {
     /// that the memo stops growing and the extra puts come back -- which is
     /// the behaviour with no memo at all, so it is never worse.
     pub(crate) endpoint_written: BTreeSet<Vec<u8>>,
+    /// How this handle's owner gives back a reader slot of its own so a fold
+    /// can run (see [`Database::set_fold_release`]). `None` for a handle
+    /// nobody else reads through.
+    fold_release: Option<FoldRelease>,
 }
+
+/// Called by a long bounded operation, between two of its committed steps,
+/// when the log is due a fold: the owner of the handle lets go of any reader
+/// slot it holds on this database, so the checkpoint that follows can run.
+pub type FoldRelease = Arc<dyn Fn() + Send + Sync>;
 
 /// Endpoint keys one transaction remembers having written. 8,192 keys is
 /// ~200 KiB and covers a commit window far larger than the 256-row batch
@@ -1506,6 +1515,7 @@ impl Database {
             edge_id_next: None,
             edge_id_dirty: false,
             endpoint_written: BTreeSet::new(),
+            fold_release: None,
         }
     }
     pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
@@ -1536,6 +1546,36 @@ impl Database {
     /// asks this to know when to give their slots back for a fold.
     pub fn checkpoint_due(&self) -> Result<bool> {
         Ok(self.store()?.checkpoint_due())
+    }
+    /// Tell this handle how its owner gives back a reader slot it holds on
+    /// the same database.
+    ///
+    /// The service keeps a published read view open at every instant, and a
+    /// checkpoint cannot fold the log while any reader holds a slot. Its own
+    /// fold point runs at the end of a writer's commit. A long bounded
+    /// operation -- a `DROP TABLE` -- commits many steps inside ONE statement
+    /// and never reaches that point, so without this its log grew until the
+    /// page-WAL allowance refused it. With a release installed, the operation
+    /// calls it between steps when a fold is due, then checkpoints.
+    pub fn set_fold_release(&mut self, release: Option<FoldRelease>) {
+        self.fold_release = release;
+    }
+    /// Commit one step of a long bounded operation, then fold the log if it
+    /// is due, first asking the owner to give back its reader slot (see
+    /// [`Database::set_fold_release`]).
+    ///
+    /// A deferred fold (`Ok(false)`: a slot is still held elsewhere) is not
+    /// an error: the committed step holds, and the next step tries again.
+    pub(crate) fn commit_step(&mut self) -> Result<()> {
+        self.commit()?;
+        if !self.checkpoint_due()? {
+            return Ok(());
+        }
+        if let Some(release) = self.fold_release.clone() {
+            release();
+        }
+        self.checkpoint()?;
+        Ok(())
     }
     /// Distinct pages held by the WAL index since the last checkpoint: what a
     /// persisted `tracked_pages` policy bounds. `None` for snapshots.

@@ -375,7 +375,10 @@ impl Database {
     pub fn drop_collection_to_end(&mut self, id: CollectionId, budget: usize) -> Result<u64> {
         loop {
             let progress = self.drop_collection_step(id, budget)?;
-            self.commit()?;
+            // Each step commits and, when the log is due, folds it: the
+            // steps of one drop can write far more log than the page-WAL
+            // allowance, and nothing else folds until the drop returns.
+            self.commit_step()?;
             if progress.done {
                 return Ok(progress.total_removed);
             }

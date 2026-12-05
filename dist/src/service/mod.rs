@@ -147,7 +147,9 @@ pub struct ServiceDatabase {
     writer: Mutex<Database>,
     /// §1: the published read view. A reader clones the `Arc` under a
     /// momentary read lock and then walks without touching this again.
-    published: RwLock<Arc<Snapshot>>,
+    /// Shared with the writer's fold release (`open`), which gives the
+    /// view's slot back between the committed steps of a long operation.
+    published: Arc<RwLock<Arc<Snapshot>>>,
     publish: Mutex<PublishState>,
     /// §2, in microseconds.
     interval_micros: AtomicU64,
@@ -185,11 +187,24 @@ impl ServiceDatabase {
             writer.checkpoint()?;
         }
         let (snapshot, _) = mint(&path, config, 1)?;
+        let published = Arc::new(RwLock::new(Arc::new(snapshot)));
+        // A long operation inside one statement (a `DROP TABLE`) commits
+        // many steps and never reaches the commit-time fold below; it calls
+        // this between steps instead, so its log folds as it goes. The view
+        // gives its slot back only when no caller holds it, exactly as at
+        // the fold point, and re-opens on its next use.
+        let view = Arc::clone(&published);
+        writer.set_fold_release(Some(Arc::new(move || {
+            let published = view.write().unwrap_or_else(|e| e.into_inner());
+            if Arc::strong_count(&published) == 1 {
+                published.release();
+            }
+        })));
         Ok(Self {
             path,
             config,
             writer: Mutex::new(writer),
-            published: RwLock::new(Arc::new(snapshot)),
+            published,
             publish: Mutex::new(PublishState {
                 last: Instant::now(),
                 dirty: false,
@@ -525,6 +540,9 @@ impl ServiceDatabase {
         {
             let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             let _ = writer.rollback();
+            // The release holds the published view too; let it go so the
+            // view really is dropped first.
+            writer.set_fold_release(None);
         }
         let Self {
             writer, published, ..
