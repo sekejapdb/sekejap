@@ -3,31 +3,67 @@ use super::*;
 
 pub(super) const HEADER_BYTES: usize = 56;
 pub(super) const COMPACT_CELLS: u64 = 1;
+/// The WAL of this database holds change records (`records.rs`), not whole
+/// page frames. Declared at creation and never changed afterwards: a WAL of
+/// one form is never read as the other.
+pub(super) const WAL_RECORDS: u64 = 2;
 
 /// Every required-feature bit this release implements. A database declaring
 /// only these opens, reads and writes in EVERY build of this release, whatever
 /// cargo features that build was compiled with (Law 8). A bit outside this set
 /// is a database this binary does not understand, and is refused before any
 /// byte of it is changed.
-pub(super) const SUPPORTED_FEATURES: u64 = COMPACT_CELLS;
+pub(super) const SUPPORTED_FEATURES: u64 = COMPACT_CELLS | WAL_RECORDS;
 
 /// What a build stamps into a database it CREATES. This is the only thing the
 /// `compact-cells` cargo feature still decides; it does not decide what this
 /// build can open. `set_create_features` lets a caller (and the compatibility
 /// tests) create a database of the other supported family without a second
 /// build of the binary.
-const DEFAULT_CREATE_FEATURES: u64 = if cfg!(feature = "compact-cells") { COMPACT_CELLS } else { 0 };
+/// `WAL_RECORDS` is declared by every database this release creates, in every
+/// build. A database created by an earlier release keeps whole-page frames.
+const DEFAULT_CREATE_FEATURES: u64 =
+    WAL_RECORDS | if cfg!(feature = "compact-cells") { COMPACT_CELLS } else { 0 };
 static CREATE_FEATURES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(DEFAULT_CREATE_FEATURES);
 
-pub(super) fn create_features() -> u64 {
+thread_local! {
+    /// A test's choice of WAL form for the databases THIS THREAD creates
+    /// (`internal::WalFrames`). `None` leaves the process setting in force.
+    static WAL_FORM_PIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+pub(super) fn pin_wal_records(pin: Option<bool>) -> Option<bool> {
+    WAL_FORM_PIN.with(|held| held.replace(pin))
+}
+/// The process setting, without a thread's pin.
+pub(super) fn process_create_features() -> u64 {
+    // `SEKEJAP_WAL_RECORDS=0` in the environment makes the databases this
+    // process creates keep whole-page frames, until a caller chooses with
+    // `set_create_features`. Tests use it for a child process that must
+    // create a database in the frame form.
+    static ENV: std::sync::Once = std::sync::Once::new();
+    ENV.call_once(|| {
+        if std::env::var("SEKEJAP_WAL_RECORDS").is_ok_and(|v| v == "0") {
+            CREATE_FEATURES.fetch_and(!WAL_RECORDS, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
     CREATE_FEATURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(super) fn create_features() -> u64 {
+    let features = process_create_features();
+    match WAL_FORM_PIN.with(|held| held.get()) {
+        Some(true) => features | WAL_RECORDS,
+        Some(false) => features & !WAL_RECORDS,
+        None => features,
+    }
 }
 pub(super) fn set_create_features(features: u64) -> Result<u64> {
     if features & !SUPPORTED_FEATURES != 0 {
         return Err(bad("cannot create a database with an unimplemented feature"));
     }
-    Ok(CREATE_FEATURES.swap(features, std::sync::atomic::Ordering::Relaxed))
+    let old = process_create_features();
+    CREATE_FEATURES.store(features, std::sync::atomic::Ordering::Relaxed);
+    Ok(old)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

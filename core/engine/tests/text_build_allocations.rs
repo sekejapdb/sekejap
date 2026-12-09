@@ -24,6 +24,21 @@ use serde_json::json;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// While it lives, text indexes this process creates take the head-tier
+/// form, whose costs this test pins. The setting is removed when it drops.
+struct HeadTierForm;
+impl HeadTierForm {
+    fn pin() -> Self {
+        std::env::set_var("SEKEJAP_TEXT_RUNS", "0");
+        Self
+    }
+}
+impl Drop for HeadTierForm {
+    fn drop(&mut self) {
+        std::env::remove_var("SEKEJAP_TEXT_RUNS");
+    }
+}
+
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static COUNTING: AtomicBool = AtomicBool::new(false);
 
@@ -79,6 +94,16 @@ fn body(i: u64) -> String {
 
 #[test]
 fn a_late_text_build_allocates_under_one_and_a_half_times_per_posting_and_never_spills() {
+    // Both forms of the full-text index. The sorted build of the runs form
+    // allocated 4.69 times per posting here when it wrote one length row per
+    // document (2026-12-08).
+    for runs in [false, true] {
+        late_build_allocations(runs);
+    }
+}
+
+fn late_build_allocations(runs: bool) {
+    let _form = (!runs).then(HeadTierForm::pin);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("allocdb");
     let scratch = std::env::temp_dir().join("e4-index-sort").join("allocdb");
@@ -109,6 +134,7 @@ fn a_late_text_build_allocates_under_one_and_a_half_times_per_posting_and_never_
 
     let bio = db.create_text_index(people, "bio_idx", "bio").unwrap();
     db.commit().unwrap();
+    assert_eq!(db.text_index_has_runs(bio).unwrap(), runs);
 
     ALLOCATIONS.store(0, Ordering::Relaxed);
     COUNTING.store(true, Ordering::Relaxed);
@@ -119,12 +145,12 @@ fn a_late_text_build_allocates_under_one_and_a_half_times_per_posting_and_never_
     let postings = DOCUMENTS * TERMS_PER_DOCUMENT;
     let per_posting = allocations as f64 / postings as f64;
     eprintln!(
-        "COST text build {allocations} allocations over {postings} postings \
+        "COST runs form {runs}: text build {allocations} allocations over {postings} postings \
          = {per_posting:.3} per posting, against 6.92 before the sort was removed"
     );
     assert!(
         per_posting <= 1.5,
-        "a late text build allocates {per_posting:.3} times per posting, over the 1.5 budget \
+        "runs form {runs}: a late text build allocates {per_posting:.3} times per posting, over the 1.5 budget \
          (6.92 before the sort was removed)"
     );
     assert!(

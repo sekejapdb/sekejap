@@ -119,7 +119,9 @@ fn main() -> Result<()> {
     let extent = u64::from(store.page_count());
     eprintln!(
         "{}",
-        json!({"backend":"page-WAL E4PWAL02","records":records,"reachable_pages":reachable,
+        json!({"backend":"page-WAL E4PWAL02",
+        "wal_form":if sekejap_core::pagewal::has_wal_records(dir)? {"change records"} else {"whole-page frames"},
+        "records":records,"reachable_pages":reachable,
         "committed_extent_pages":extent,"data_file_pages":len("data")/4096,
         "wal_bytes":len("wal"),"publication_hint_bytes":len("readers.lock"),
         "nonreachable_nonmeta_pages":extent.saturating_sub(2+reachable),

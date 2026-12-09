@@ -552,6 +552,8 @@ fn resource_policy_is_persisted_as_e4limit1_enforced_per_field_and_refused_when_
 /// holds it is reported, not assumed.
 #[test]
 fn metadata_transaction_cost_is_measured_and_a_policy_below_it_refuses_explicitly() {
+    // The floor below is the cost in whole-page frames.
+    let _frames = sekejap_core::internal::WalFrames::pin();
     // It writes and reads 0.18-format header or descriptor bytes: pinned
     // to that format (a Register file's are `supportive::*_tests`).
     let _pin = sekejap_core::internal::LegacyFormat::pin();

@@ -23,13 +23,15 @@ pub(crate) const TERM_STATS: u8 = 0x77;
 pub(super) const CORPUS_STATS: u8 = 0x78;
 pub(crate) const TEXT_TAGS: [u8; 4] = [POSTING, NORM, TERM_STATS, CORPUS_STATS];
 /// Every tag a text index owns, including the packed segment tier.
-pub(super) const ALL_TEXT_TAGS: [u8; 6] = [
+pub(super) const ALL_TEXT_TAGS: [u8; 8] = [
     POSTING,
     NORM,
     TERM_STATS,
     CORPUS_STATS,
     segments::SEGMENT,
     segments::NORM_BLOCK,
+    runs::PENDING,
+    runs::RUN,
 ];
 pub(crate) const BM25_VERSION: u16 = 1;
 const MAX_QUERY_TERMS: usize = 64;
@@ -113,6 +115,7 @@ pub(crate) struct Corpus {
 }
 
 pub mod fuzzy;
+pub mod runs;
 pub(crate) mod segments;
 pub(crate) mod trigram;
 mod unicode_v1;
@@ -125,6 +128,14 @@ mod unicode_v1;
 pub(crate) fn segments_enabled(db: &Database) -> bool {
     db.index_header
         .is_some_and(|header| header.features & segments::SEGMENT_FEATURE != 0)
+}
+
+/// May this index hold packed `0x7B` norm blocks and the empty `0x76` value?
+/// Every index of a database with the segment bit, and every index in the
+/// runs form, whose builds pack their lengths. Asked per index so that a
+/// runs-form build never changes how another index of the file is written.
+pub(crate) fn packed_norms(db: &Database, id: IndexId) -> Result<bool> {
+    Ok(segments_enabled(db) || (runs::enabled(db) && runs::view(db, id)?.is_some()))
 }
 
 pub(crate) fn index_prefix(tag: u8, id: IndexId) -> Vec<u8> {
@@ -218,7 +229,8 @@ pub(crate) struct Norm {
 /// resident for the life of one query page.
 #[derive(Default)]
 pub(crate) struct TextScratch {
-    block: Option<u64>,
+    /// The index and block number `entries` were decoded from.
+    block: Option<(IndexId, u64)>,
     entries: Vec<(usize, u32)>,
     /// No `0x76` head row exists for any sequence in `head_from ..` below
     /// `head_next`. `head_next` is the first head row at or after `head_from`,
@@ -228,6 +240,168 @@ pub(crate) struct TextScratch {
     head_scanned: bool,
     /// One decoded packed segment per `(index, term)` this query has touched.
     windows: Vec<TermWindow>,
+    /// What this query holds about each index in the runs form.
+    runs: Vec<runs::RunView>,
+    /// Document lengths of an index without packed norm blocks (the runs
+    /// form keeps one `0x76` row per document), read a window at a time.
+    norms: NormWindow,
+}
+
+/// Consecutive `0x76` rows of one index, read with one seek.
+///
+/// `rows` holds every row whose sequence is in `from ..= upto`, ascending, so
+/// a sequence in that span that `rows` does not list has no row. Scored
+/// documents arrive in ascending order, so one seek serves many of them
+/// instead of one root-to-leaf descent each. Rows are read as borrows from
+/// the leaf, with no allocation. The window grows while candidates are dense
+/// (fewer than `NORM_WINDOW_GAP` rows skipped per lookup) and shrinks when
+/// they are sparse, so a sparse query reads little more than a point lookup
+/// would.
+struct NormWindow {
+    index: Option<IndexId>,
+    from: u64,
+    upto: u64,
+    /// `lengths[s - from]` is the head row of document `s`: its length,
+    /// [`REMOVED`] for the empty value, or [`NO_NORM`] when it has none.
+    lengths: Vec<u32>,
+    /// Is the index the window reads in the runs form? Asked once per index.
+    runs: Option<(IndexId, bool)>,
+    /// Lookups answered since the last fill.
+    used: usize,
+    /// Sequences the next fill covers.
+    size: usize,
+}
+
+impl Default for NormWindow {
+    fn default() -> Self {
+        Self {
+            index: None,
+            from: 1,
+            upto: 0,
+            lengths: Vec::new(),
+            runs: None,
+            used: 0,
+            size: NORM_WINDOW_MIN,
+        }
+    }
+}
+
+const NORM_WINDOW_MIN: usize = 8;
+const NORM_WINDOW_MAX: usize = 1024;
+const NORM_WINDOW_GAP: usize = 64;
+/// A sequence with no norm row inside a window. A stored length is a `u32`
+/// token count that never reaches this value or the next one: an analysis
+/// refuses far earlier.
+const NO_NORM: u32 = u32::MAX;
+/// A head row with the EMPTY value: the document is not in the index,
+/// whatever a packed block says (`decode_norm`).
+const REMOVED: u32 = u32::MAX - 1;
+
+impl NormWindow {
+    /// Is `id` in the runs form? Cached for the index the query reads.
+    fn is_runs(&mut self, db: &Database, id: IndexId) -> Result<bool> {
+        if let Some((known, runs)) = self.runs {
+            if known == id {
+                return Ok(runs);
+            }
+        }
+        let runs = runs::view(db, id)?.is_some();
+        self.runs = Some((id, runs));
+        Ok(runs)
+    }
+
+    /// The head row of `sequence`: `None` when there is none, `Some(None)`
+    /// for the empty value (accepted only where `removed` allows it), and
+    /// `Some(Some(length))` otherwise.
+    fn head(
+        &mut self,
+        db: &Database,
+        id: IndexId,
+        sequence: u64,
+        removed: bool,
+    ) -> Result<Option<Option<u32>>> {
+        if self.index != Some(id) || sequence < self.from || sequence > self.upto {
+            self.fill(db, id, sequence, removed)?;
+        }
+        self.used += 1;
+        Ok(match self.lengths.get((sequence - self.from) as usize) {
+            None | Some(&NO_NORM) => None,
+            Some(&REMOVED) => Some(None),
+            Some(&length) => Some(Some(length)),
+        })
+    }
+
+    fn fill(&mut self, db: &Database, id: IndexId, from: u64, removed: bool) -> Result<()> {
+        if self.index == Some(id) {
+            self.size = if self.used > 1 && self.used * NORM_WINDOW_GAP >= self.size {
+                (self.size * 2).min(NORM_WINDOW_MAX)
+            } else {
+                (self.size / 4).max(NORM_WINDOW_MIN)
+            };
+        }
+        let prefix = index_prefix(NORM, id);
+        let mut start = prefix.clone();
+        start.extend(ordered(from));
+        self.index = Some(id);
+        self.from = from;
+        // The window covers `size` sequences; past the last norm row of the
+        // index it covers everything.
+        self.upto = from.saturating_add(self.size as u64 - 1);
+        self.used = 0;
+        self.lengths.clear();
+        let (end, lengths, upto) = (self.upto, &mut self.lengths, &mut self.upto);
+        let mut failed = None;
+        let mut reached = false;
+        db.store()?.range(&start)?.for_each_ref(|key, value| {
+            if !key.starts_with(&prefix) {
+                return false;
+            }
+            let mut at = prefix.len();
+            let sequence = match read_ordered(key, &mut at) {
+                Ok(sequence) if at == key.len() && sequence >= from => sequence,
+                Ok(_) => {
+                    failed = Some(corrupt("text norm key identity"));
+                    return false;
+                }
+                Err(error) => {
+                    failed = Some(error);
+                    return false;
+                }
+            };
+            if sequence > end {
+                reached = true;
+                return false;
+            }
+            let slot = (sequence - from) as usize;
+            if value.is_empty() && removed {
+                lengths.resize(slot, NO_NORM);
+                lengths.push(REMOVED);
+                return true;
+            }
+            match decode_u32(value, "text document length") {
+                Ok(length) if length < REMOVED => {
+                    lengths.resize(slot, NO_NORM);
+                    lengths.push(length);
+                    true
+                }
+                Ok(_) => {
+                    failed = Some(corrupt("text document length bounds"));
+                    false
+                }
+                Err(error) => {
+                    failed = Some(error);
+                    false
+                }
+            }
+        })?;
+        if !reached {
+            *upto = u64::MAX;
+        }
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
 }
 
 /// What one query knows about one term's postings, across both tiers.
@@ -265,7 +439,7 @@ struct TermWindow {
 impl TextScratch {
     fn packed(&mut self, db: &Database, id: IndexId, sequence: u64) -> Result<Option<u32>> {
         let block = segments::norm_block_of(sequence);
-        if self.block != Some(block) {
+        if self.block != Some((id, block)) {
             self.entries.clear();
             if let Some(value) = db
                 .store()?
@@ -273,7 +447,7 @@ impl TextScratch {
             {
                 segments::decode_norm_block(&value, &mut self.entries)?;
             }
-            self.block = Some(block);
+            self.block = Some((id, block));
         }
         let slot = segments::norm_slot_of(sequence);
         // `decode_norm_block` yields ascending slots, so the binary search is
@@ -491,13 +665,21 @@ pub(crate) fn read_norm_cached(
     sequence: u64,
     cache: &mut TextScratch,
 ) -> Result<Norm> {
+    // The runs form: head rows through the window, and the packed block only
+    // for a document that has no head row. A build packs its lengths into
+    // blocks; a live write leaves a head row, which overrides the block.
+    if runs::enabled(db) && cache.norms.is_runs(db, id)? {
+        return Ok(match cache.norms.head(db, id, sequence, true)? {
+            Some(length) => Norm { length, packed: false },
+            None => {
+                let length = cache.packed(db, id, sequence)?;
+                Norm { length, packed: length.is_some() }
+            }
+        });
+    }
     if !segments_enabled(db) {
-        let head = db.store()?.get(&norm_key(id, sequence))?;
         return Ok(Norm {
-            length: head
-                .as_deref()
-                .map(|bytes| decode_u32(bytes, "text document length"))
-                .transpose()?,
+            length: cache.norms.head(db, id, sequence, false)?.flatten(),
             packed: false,
         });
     }
@@ -516,7 +698,7 @@ pub(crate) fn read_norm_cached(
 /// a writer touches one document and then moves on, so a range seek for the
 /// head row would cost it more than the point get it replaces.
 pub(super) fn read_norm(db: &Database, id: IndexId, sequence: u64) -> Result<Norm> {
-    let segments_on = segments_enabled(db);
+    let segments_on = packed_norms(db, id)?;
     let head = db.store()?.get(&norm_key(id, sequence))?;
     if !segments_on {
         return Ok(Norm {
@@ -671,6 +853,10 @@ pub(crate) fn read_corpus(db: &Database, id: IndexId) -> Result<Corpus> {
 }
 
 pub(crate) fn read_df(db: &Database, id: IndexId, term: &str) -> Result<Option<u64>> {
+    if let Some(view) = runs::view(db, id)? {
+        let count = view.df(db, id, term)?;
+        return Ok((count != 0).then_some(count));
+    }
     db.store()?
         .get(&term_stats_key(id, term))?
         .map(|bytes| {
@@ -697,6 +883,9 @@ pub(crate) fn read_df(db: &Database, id: IndexId, term: &str) -> Result<Option<u
 /// merge passes over it. Nothing has to consult the norm row to decide whether
 /// a posting is alive.
 pub(crate) struct TermPostings<'a> {
+    /// `Some` for an index in the runs form; the two tiers below are then
+    /// empty and unread.
+    runs: Option<runs::RunStream<'a>>,
     segments: Option<SegmentSource<'a>>,
     head: HeadSource<'a>,
     expected: u64,
@@ -723,7 +912,9 @@ struct SegmentSource<'a> {
 }
 
 struct HeadSource<'a> {
-    inner: RangeIter<'a>,
+    /// `None` for an index in the runs form, which has no head rows: a
+    /// cursor here would cost a descent per term and read nothing.
+    inner: Option<RangeIter<'a>>,
     prefix: Vec<u8>,
     head: Option<(u64, u32)>,
     previous: Option<u64>,
@@ -734,6 +925,39 @@ struct HeadSource<'a> {
 
 impl<'a> TermPostings<'a> {
     pub(crate) fn open(db: &'a Database, id: IndexId, term: &str, expected: u64) -> Result<Self> {
+        Self::open_tiers(db, id, term, expected, 0)
+    }
+
+    fn open_tiers(
+        db: &'a Database,
+        id: IndexId,
+        term: &str,
+        expected: u64,
+        from: u64,
+    ) -> Result<Self> {
+        let runs = match runs::view(db, id)? {
+            Some(view) => Some(runs::RunStream::open(db, id, &view, term, from)?),
+            None => None,
+        };
+        if runs.is_some() {
+            let prefix = posting_prefix(id, term);
+            return Ok(Self {
+                runs,
+                segments: None,
+                head: HeadSource {
+                    inner: None,
+                    prefix,
+                    head: None,
+                    previous: None,
+                    done: true,
+                    loaded: false,
+                    tombstones: false,
+                },
+                expected,
+                seen: 0,
+                resumed: from > 1,
+            });
+        }
         let tombstones = segments_enabled(db);
         let segments = if tombstones {
             let prefix = segments::segment_prefix(id, term);
@@ -751,9 +975,10 @@ impl<'a> TermPostings<'a> {
         };
         let prefix = posting_prefix(id, term);
         Ok(Self {
+            runs: None,
             segments,
             head: HeadSource {
-                inner: db.store()?.range(&prefix)?,
+                inner: Some(db.store()?.range(&prefix)?),
                 prefix,
                 head: None,
                 previous: None,
@@ -798,6 +1023,9 @@ impl<'a> TermPostings<'a> {
         if from <= 1 {
             return Self::open(db, id, term, expected);
         }
+        if runs::enabled(db) && runs::view(db, id)?.is_some() {
+            return Self::open_tiers(db, id, term, expected, from);
+        }
         let tombstones = segments_enabled(db);
         let segments = if tombstones {
             let prefix = segments::segment_prefix(id, term);
@@ -817,9 +1045,10 @@ impl<'a> TermPostings<'a> {
         let prefix = posting_prefix(id, term);
         let start = posting_key(id, term, from);
         Ok(Self {
+            runs: None,
             segments,
             head: HeadSource {
-                inner: db.store()?.range(&start)?,
+                inner: Some(db.store()?.range(&start)?),
                 prefix,
                 head: None,
                 previous: None,
@@ -875,7 +1104,7 @@ impl<'a> TermPostings<'a> {
         if self.head.loaded || self.head.done {
             return Ok(());
         }
-        let Some(row) = self.head.inner.next() else {
+        let Some(row) = self.head.inner.as_mut().and_then(|inner| inner.next()) else {
             self.head.done = true;
             return Ok(());
         };
@@ -910,6 +1139,33 @@ impl<'a> TermPostings<'a> {
         &mut self,
         spend: &mut impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<Option<(u64, u32)>, E> {
+        if let Some(runs) = self.runs.as_mut() {
+            loop {
+                let next = runs.next().map_err(E::from)?;
+                spend()?;
+                match next {
+                    None => {
+                        if !self.resumed && self.seen != self.expected {
+                            return Err(E::from(corrupt(
+                                "text posting count disagrees with term statistics",
+                            )));
+                        }
+                        return Ok(None);
+                    }
+                    // The newest posting of this row is a tombstone.
+                    Some((_, 0)) => continue,
+                    Some(posting) => {
+                        if self.seen == self.expected {
+                            return Err(E::from(corrupt(
+                                "text posting count exceeds term statistics",
+                            )));
+                        }
+                        self.seen += 1;
+                        return Ok(Some(posting));
+                    }
+                }
+            }
+        }
         loop {
             self.load_segment().map_err(E::from)?;
             self.load_head().map_err(E::from)?;
@@ -976,6 +1232,21 @@ pub(crate) fn point_posting(
     segments_on: bool,
     scratch: &mut TextScratch,
 ) -> Result<Option<u32>> {
+    if runs::enabled(db) {
+        let at = match scratch.runs.iter().position(|view| view.index == id) {
+            Some(at) => Some(at),
+            None => match runs::view(db, id)? {
+                Some(view) => {
+                    scratch.runs.push(runs::RunView::new(id, view));
+                    Some(scratch.runs.len() - 1)
+                }
+                None => None,
+            },
+        };
+        if let Some(at) = at {
+            return scratch.runs[at].posting(db, term, sequence);
+        }
+    }
     if !segments_on {
         // One tier, one point read: exactly what this was before segments.
         let Some(value) = db.store()?.get(&posting_key(id, term, sequence))? else {
@@ -1020,6 +1291,9 @@ fn apply_transition(
     new: Option<&Analysis>,
 ) -> Result<()> {
     descriptor(index)?;
+    if let Some(manifest) = runs::manifest(db, index.id)? {
+        return runs::apply(db, index, entity, old, new, manifest);
+    }
     let norm_key = norm_key(index.id, entity.sequence);
     let persisted_norm = read_norm(db, index.id, entity.sequence)?;
     let contributed = persisted_norm.length.is_some();
@@ -1260,6 +1534,9 @@ pub(crate) fn build_documents(
     documents_in: Vec<(EntityId, Option<Analysis>)>,
 ) -> Result<()> {
     descriptor(index)?;
+    if runs::manifest(db, index.id)?.is_some() {
+        return runs::build(db, index, documents_in);
+    }
     let mut corpus = read_corpus(db, index.id)?;
     // term -> (sequence, term frequency), both ascending by construction.
     let mut postings: BTreeMap<String, Vec<(u64, u32)>> = BTreeMap::new();
@@ -1352,6 +1629,12 @@ fn any_with_prefix(db: &Database, prefix: &[u8]) -> Result<bool> {
 /// than guessed at (Law 3): cancel the index and create it again.
 pub(crate) fn sorted_build_possible(db: &Database, i: &IndexInfo) -> Result<bool> {
     descriptor(i)?;
+    // The runs form has a sorted build of its own (`runs::build_sorted`),
+    // from a clean slate only: once a row has a norm it has contributed, and
+    // the chunked builder goes on from there.
+    if runs::manifest(db, i.id)?.is_some() {
+        return Ok(!any_with_prefix(db, &index_prefix(NORM, i.id))?);
+    }
     if !any_with_prefix(db, &index_prefix(NORM, i.id))?
         && !any_with_prefix(db, &index_prefix(segments::NORM_BLOCK, i.id))?
     {
@@ -1571,6 +1854,9 @@ pub(crate) fn build_sorted(
     max_commits: Option<usize>,
 ) -> Result<usize> {
     descriptor(i)?;
+    if runs::manifest(db, i.id)?.is_some() {
+        return runs::build_sorted(db, i, chunk_rows, max_commits);
+    }
     clear_unpublished(db, i)?;
 
     let mut analyzer = build_analyzer(i);
@@ -2004,7 +2290,7 @@ impl Database {
             IndexFamily::Text,
             TEXT_FEATURE,
         )?;
-        let result = put_corpus(
+        let mut result = put_corpus(
             self,
             id,
             Corpus {
@@ -2012,8 +2298,33 @@ impl Database {
                 tokens: 0,
             },
         );
+        if result.is_ok() && self.text_form.unwrap_or_else(runs::create_runs) {
+            result = runs::create(self, id);
+        }
         self.finish(result.map_err(Error::from))?;
         Ok(id)
+    }
+
+    /// Is this text index in the runs form (`index::text::runs`)?
+    pub fn text_index_has_runs(&self, id: IndexId) -> Result<bool> {
+        Ok(runs::manifest(self, id)?.is_some())
+    }
+
+    /// The numbers of the runs a reader of this text index reads, oldest
+    /// first. Empty for an index in the head-tier form. A diagnostic: tests
+    /// use it to name a run.
+    pub fn text_index_runs(&self, id: IndexId) -> Result<Vec<u64>> {
+        Ok(runs::manifest(self, id)?
+            .map(|manifest| manifest.runs.iter().map(|run| run.no).collect())
+            .unwrap_or_default())
+    }
+
+    /// The form the NEXT text indexes this handle creates take: `Some(true)`
+    /// the runs form, `Some(false)` the head-tier form, `None` the default.
+    /// `REINDEX` uses it to rebuild an index in the form it already has, so
+    /// that routine maintenance never changes a file's feature word (Law 8).
+    pub fn set_text_index_form(&mut self, form: Option<bool>) {
+        self.text_form = form;
     }
 
     /// A trigram index over a Text field (`col gin_trgm_ops`, 0.19 A1): a
@@ -2287,6 +2598,8 @@ mod validation_tests {
 
     #[test]
     fn merge_refuses_df_smaller_than_postings_and_missing_df_with_postings() {
+        // This test edits the keys of the head-tier form.
+        std::env::set_var("SEKEJAP_TEXT_RUNS", "0");
         let temp = tempfile::tempdir().unwrap();
         let mut db = Database::create(temp.path().join("db"), cfg()).unwrap();
         let collection = db

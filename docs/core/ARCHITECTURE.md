@@ -25,6 +25,23 @@ Contract: `docs/core/V2_COLLECTION_INTEGRATION.md`, `docs/core/FORMAT_V2.md`,
 offset 28). WAL cap is 16 MiB (or the persisted `wal_bytes` policy). Two
 checkpoint metadata copies live in data pages 0 and 1 (`src/store/pagewal/format.rs`).
 
+A database created with the `WAL_RECORDS` feature bit (every database created
+by 0.21.0 or later) writes change records instead of frames
+(`src/store/pagewal/records.rs`). The first change to a page after a checkpoint
+is written as the page without its longest run of zero bytes; later changes are
+`offset, length, bytes` stretches against the page as its earlier records leave
+it; after 16 change records the page is written whole again. A commit record is
+48 bytes. Each record has a 32-byte header and checksums seeded by the database
+identity. A database without the bit keeps 4,144-byte frames; its form never
+changes.
+
+A rollback restores the writer's committed state (page list, extent,
+transaction) from memory when the WAL file ends where the writer last wrote and
+no commit or checkpoint has failed since it opened; otherwise it reads the WAL
+from its start and adopts what the files durably hold. A reader opened by path
+beside a writer of the same process takes that writer's committed page list
+under the reader gate instead of reading the WAL.
+
 A transaction is published only after the commit frame's FULL barrier returns
 and the writer records `(floor, tx, end)` in the two-copy hint `readers.lock`
 (`E4PWHNT1`, 96 logical bytes). Readers beside a live writer inspect exactly
@@ -142,6 +159,17 @@ Packed segment tier (`src/index/text/segments.rs`, `SEGMENT_FEATURE`):
 overrides a packed block; `tf = 0` is the posting tombstone. BM25 (`k1=1.2`,
 `b=0.75`, version 1) ranks; `TextMatch::{Any, All, Phrase}`. Phrase membership
 is refined from the primary text.
+
+Runs form (`src/index/text/runs.rs`, `RUN_FEATURE`; every text index created
+by 0.21.0 or later). A save writes one `0x80` pending entry per row holding all of its
+terms. Pending entries are flushed at 128 KiB into an immutable run under `0x81`
+(term blocks of at most 1 KiB, a term dictionary, statistics), and runs are
+merged eight at a time in bounded steps of later saves. A word list serves
+typo-tolerant search. Document lengths: a live save writes one `0x76` row; a
+build over existing rows packs them into `0x7B` blocks, as the segment tier's
+late build does, and the empty `0x76` value marks a packed row as deleted. The
+`0x7B` keyspace is admitted under `RUN_FEATURE` as well, and the segment bit is
+not set, so other text indexes of the file keep their write path.
 
 On **50,000 rows, this Mac, 2026-09-20**, `text_one` median 1,065.625 µs (sekejap)
 vs 8,153.083 µs (Postgres), 930,877 matching postings counted, AGREE;

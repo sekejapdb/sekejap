@@ -53,7 +53,9 @@ fn either_created_encoding_round_trips_and_keeps_its_declared_bits() {
         db.checkpoint().unwrap();
         drop(db);
 
-        let want = if compact { 1 } else { 0 };
+        // Bit 1 is the cell encoding. Bit 2 is the WAL form (change
+        // records), which every database created now declares.
+        let want = 2 | if compact { 1 } else { 0 };
         assert_eq!(declared(&p), want, "a created database declares its own encoding");
 
         // Reopen and mutate with the create-time default set the OTHER way:
@@ -102,7 +104,9 @@ fn either_created_encoding_round_trips_and_keeps_its_declared_bits() {
         }
         db.commit().unwrap();
         drop(db);
-        let want = if compact { 1 } else { 0 };
+        // Bit 1 is the cell encoding. Bit 2 is the WAL form (change
+        // records), which every database created now declares.
+        let want = 2 | if compact { 1 } else { 0 };
         assert_eq!(declared(&p), want);
 
         set_create_compact_cells(!compact).unwrap();

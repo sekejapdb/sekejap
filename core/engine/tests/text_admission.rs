@@ -13,6 +13,8 @@ use serde_json::json;
 use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 fn cfg() -> Config {
+    // This file pins the bytes of the head-tier text index form.
+    std::env::set_var("SEKEJAP_TEXT_RUNS", "0");
     Config {
         budget_bytes: 1 << 20,
         io: IoMode::Buffered,

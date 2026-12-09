@@ -86,8 +86,25 @@ struct Run<F> {
     emit: F,
     /// The Register of a Register file; `None` for a 0.18-format file.
     sup: Option<crate::supportive::header::Supportive>,
+    /// Text index id -> is it in the runs form (`index::text::runs`)?
+    text_runs: std::collections::BTreeMap<u64, bool>,
+    /// Text index id (runs form) -> how many `(row, term)` pairs the rows
+    /// hold, counted by the pass over the rows. The pass over the index
+    /// checks each live posting against its row, so the two counts being
+    /// equal means no posting is missing.
+    text_expected: std::collections::BTreeMap<u64, u64>,
 }
 impl<F: FnMut(&VerificationIssue)> Run<F> {
+    fn text_runs(&mut self, i: &IndexInfo) -> Result<bool> {
+        if let Some(known) = self.text_runs.get(&i.id.0) {
+            return Ok(*known);
+        }
+        let known = self
+            .read(&crate::index::text::runs::pending_prefix(i.id))?
+            .is_some();
+        self.text_runs.insert(i.id.0, known);
+        Ok(known)
+    }
     /// A supportive value: the Register entry on a Register file, the 0.18
     /// primary-tree key otherwise. One budgeted point read either way.
     fn entry(&mut self, key: &crate::supportive::carrier::Key, legacy: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -866,6 +883,8 @@ pub fn verify_indexed_source(
         report: VerificationReport::default(),
         emit,
         sup: None,
+        text_runs: Default::default(),
+        text_expected: Default::default(),
     };
     let header = if crate::supportive::header::anchored(&*run.reader)? {
         // A Register file: the header facts are Register entries, read by
@@ -1175,6 +1194,8 @@ pub fn verify_indexed_source(
                     | 0x7d
                     | 0x7e
                     | 0x7f
+                    | 0x80
+                    | 0x81
             )
         );
         if !known {
@@ -1679,7 +1700,16 @@ fn verify_expected<F: FnMut(&VerificationIssue)>(
             let f = field(l, row, &i.field)?;
             if let crate::dense_v3::FieldValue::Inline(Value::String(text)) = f {
                 let a = crate::index::text::analyze_value(i, &text)?;
+                // Runs form: the postings are judged from the index side
+                // (`verify_text_runs`), which needs this count.
+                let runs_form = run.text_runs(i)?;
+                if runs_form {
+                    *run.text_expected.entry(i.id.0).or_default() += a.terms.len() as u64;
+                }
                 for (term, tf) in &a.terms {
+                    if runs_form {
+                        break;
+                    }
                     let key = crate::index::text::posting_key(i.id, term, id.sequence);
                     let mut actual = run.read(&key)?;
                     // No head row: the posting may be packed inside a segment.
@@ -2722,7 +2752,508 @@ fn verify_text_segments<F: FnMut(&VerificationIssue)>(
     Ok(())
 }
 
+/// The first entry at or after `start` and before `end`, through the
+/// verifier's own reader: one descent.
+fn first_entry<F: FnMut(&VerificationIssue)>(
+    run: &mut Run<F>,
+    start: &[u8],
+    end: Option<&[u8]>,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    if end.is_some_and(|end| end <= start) {
+        return Ok(None);
+    }
+    run.report.point_reads = run
+        .report
+        .point_reads
+        .checked_add(1)
+        .ok_or_else(|| corrupt("verifier read count"))?;
+    if run.report.point_reads > run.limits.max_point_reads {
+        return Err(Error::Kernel(kernel::Error::ResourceLimit(
+            "index verifier point-read budget exceeded",
+        )));
+    }
+    let mut found = None;
+    let outcome = run.reader.visit_range(start, end, |key, value| {
+        found = Some((key.to_vec(), value.to_vec()));
+        Err(kernel::Error::Corrupt {
+            page_no: 0,
+            why: "one entry was asked for",
+        })
+    });
+    match (found, outcome) {
+        (Some(entry), _) => Ok(Some(entry)),
+        (None, Ok(_)) => Ok(None),
+        (None, Err(error)) => Err(error.into()),
+    }
+}
+
+/// One run of a text index in the runs form, read forward once: its posting
+/// blocks, and beside them its dictionary, whose entry for each term must
+/// state what the blocks hold for it.
+struct RunPass {
+    no: u64,
+    blocks_next: Vec<u8>,
+    blocks_end: Option<Vec<u8>>,
+    blocks_done: bool,
+    block: Vec<crate::index::text::runs::Record>,
+    record: usize,
+    at: usize,
+    last: Option<(Vec<u8>, u64)>,
+    dictionary_next: Vec<u8>,
+    dictionary_end: Option<Vec<u8>>,
+    dictionary_done: bool,
+    entries: std::collections::VecDeque<(Vec<u8>, u64, u64)>,
+    bytes: u64,
+    /// The term whose postings are being counted, with `(positive, over)`.
+    counting: Option<(Vec<u8>, u64, u64)>,
+}
+impl RunPass {
+    fn new(id: IndexId, no: u64) -> Self {
+        use crate::index::text::runs::raw;
+        let blocks = raw::blocks_prefix(id, no);
+        let dictionary = raw::dictionary_prefix(id, no);
+        Self {
+            no,
+            blocks_end: prefix_end(&blocks),
+            blocks_next: blocks,
+            blocks_done: false,
+            block: Vec::new(),
+            record: 0,
+            at: 0,
+            last: None,
+            dictionary_end: prefix_end(&dictionary),
+            dictionary_next: dictionary,
+            dictionary_done: false,
+            entries: Default::default(),
+            bytes: 0,
+            counting: None,
+        }
+    }
+    /// The posting this run stands on.
+    fn head<F: FnMut(&VerificationIssue)>(
+        &mut self,
+        run: &mut Run<F>,
+        i: &IndexInfo,
+    ) -> Result<Option<(&[u8], u64, u32)>> {
+        use crate::index::text::runs::raw;
+        loop {
+            while self.record < self.block.len() && self.at >= self.block[self.record].1.len() {
+                self.record += 1;
+                self.at = 0;
+            }
+            if self.record < self.block.len() {
+                break;
+            }
+            if self.blocks_done {
+                return Ok(None);
+            }
+            let end = self.blocks_end.clone();
+            let Some((key, value)) = first_entry(run, &self.blocks_next, end.as_deref())? else {
+                self.blocks_done = true;
+                return Ok(None);
+            };
+            self.bytes += (key.len() + value.len()) as u64;
+            self.blocks_next = key.clone();
+            self.blocks_next.push(0);
+            self.block.clear();
+            self.record = 0;
+            self.at = 0;
+            let block = match raw::decode_block(&value) {
+                Ok(block) => block,
+                Err(_) => {
+                    malformed(run, IssueClass::Derived, &key, Some(i.id), None, "text run block is malformed")?;
+                    continue;
+                }
+            };
+            // The key names the block's first posting, and the postings
+            // ascend by `(term, row)` within the block and from the block
+            // before it.
+            let mut ordered = block.first().is_some_and(|(term, postings)| {
+                postings.first().is_some_and(|(row, _)| raw::block_key(i.id, self.no, term, *row) == key)
+            });
+            let mut last = self.last.take();
+            for (term, postings) in &block {
+                ordered &= !postings.is_empty();
+                for (row, _) in postings {
+                    ordered &= last
+                        .as_ref()
+                        .is_none_or(|(t, r)| (t.as_slice(), *r) < (term.as_slice(), *row));
+                    last = Some((term.clone(), *row));
+                }
+            }
+            self.last = last;
+            if !ordered {
+                malformed(run, IssueClass::Derived, &key, Some(i.id), None, "text run block key or order is malformed")?;
+                continue;
+            }
+            self.block = block;
+        }
+        let (term, postings) = &self.block[self.record];
+        let (row, v) = postings[self.at];
+        Ok(Some((term.as_slice(), row, v)))
+    }
+    /// The next dictionary entry of this run.
+    fn entry<F: FnMut(&VerificationIssue)>(
+        &mut self,
+        run: &mut Run<F>,
+        i: &IndexInfo,
+    ) -> Result<Option<(Vec<u8>, u64, u64)>> {
+        use crate::index::text::runs::raw;
+        while self.entries.is_empty() && !self.dictionary_done {
+            let end = self.dictionary_end.clone();
+            let Some((key, value)) = first_entry(run, &self.dictionary_next, end.as_deref())? else {
+                self.dictionary_done = true;
+                break;
+            };
+            self.bytes += (key.len() + value.len()) as u64;
+            self.dictionary_next = key.clone();
+            self.dictionary_next.push(0);
+            match raw::decode_dictionary(&value) {
+                Ok(entries)
+                    if entries
+                        .first()
+                        .is_some_and(|(term, _, _)| raw::dictionary_key(i.id, self.no, term) == key) =>
+                {
+                    self.entries.extend(entries)
+                }
+                _ => malformed(run, IssueClass::Derived, &key, Some(i.id), None, "text run dictionary block is malformed")?,
+            }
+        }
+        Ok(self.entries.pop_front())
+    }
+    /// The term this run was counting is complete: its dictionary entry must
+    /// say the same.
+    fn close_term<F: FnMut(&VerificationIssue)>(&mut self, run: &mut Run<F>, i: &IndexInfo) -> Result<()> {
+        use crate::index::text::runs::raw;
+        let Some((term, positive, over)) = self.counting.take() else {
+            return Ok(());
+        };
+        let key = raw::dictionary_key(i.id, self.no, &term);
+        let stated = self.entry(run, i)?;
+        let encode = |term: &[u8], positive: u64, over: u64| {
+            let mut bytes = term.to_vec();
+            bytes.push(0);
+            bytes.extend(positive.to_be_bytes());
+            bytes.extend(over.to_be_bytes());
+            bytes
+        };
+        let actual = stated.map(|(term, positive, over)| encode(&term, positive, over));
+        run.mismatch(
+            IssueClass::Derived,
+            &key,
+            Some(i.id),
+            None,
+            actual.as_deref(),
+            Some(&encode(&term, positive, over)),
+            "text run dictionary entry against the run's postings",
+        )
+    }
+    /// Count the posting stood on into its term, and move past it.
+    fn take<F: FnMut(&VerificationIssue)>(&mut self, run: &mut Run<F>, i: &IndexInfo, term: &[u8], v: u32) -> Result<()> {
+        if self.counting.as_ref().is_some_and(|(counted, _, _)| counted.as_slice() != term) {
+            self.close_term(run, i)?;
+        }
+        let (_, positive, over) = self.counting.get_or_insert_with(|| (term.to_vec(), 0, 0));
+        *positive += u64::from(v >> 1 != 0);
+        *over += u64::from(v & 1);
+        self.at += 1;
+        Ok(())
+    }
+}
+
+/// A text index in the runs form, from the index side.
+///
+/// A reader's answer for `(term, row)` is the NEWEST posting any source
+/// holds for it: the runs of the manifest, oldest first, then the pending
+/// entries. This pass reads every source forward once, side by side, and for
+/// every `(term, row)`:
+///
+/// * the newest posting, when it is not a tombstone, must be what the row's
+///   own text gives for the term;
+/// * each posting's carry flag must say whether the next older posting of
+///   the same `(term, row)` was live, which is what makes the document
+///   frequencies sum right;
+/// * each run's dictionary must state, per term, the counts of that run's
+///   postings;
+/// * every term of a run must be in the word list or the recent words, or a
+///   typo-tolerant search would not find it.
+///
+/// The live postings are counted, and the pass over the rows counted the
+/// `(row, term)` pairs the rows hold. Every live posting matched a row, so
+/// equal counts mean none is missing. Unequal counts are reported for the
+/// index as a whole: this pass cannot name the missing posting.
+///
+/// Memory: one block and one dictionary block per run, the pending entries
+/// and the recent words, all of which have fixed limits.
+fn verify_text_runs<F: FnMut(&VerificationIssue)>(run: &mut Run<F>, i: &IndexInfo) -> Result<()> {
+    use crate::index::text::runs::raw;
+    let manifest_key = raw::manifest_key(i.id);
+    let Some(stored) = run.read(&manifest_key)? else {
+        return Ok(());
+    };
+    let Ok(manifest) = raw::decode_manifest(&stored) else {
+        return malformed(run, IssueClass::Derived, &manifest_key, Some(i.id), None, "text run manifest is malformed");
+    };
+
+    // The pending entries: `(term, row, v)`, and their size.
+    let mut pending: Vec<(Vec<u8>, u64, u32)> = Vec::new();
+    let mut pending_bytes = 0u64;
+    let source = run.reader.clone();
+    let end = prefix_end(&manifest_key);
+    visit(&source, &manifest_key, end.as_deref(), |key, value| {
+        if key == manifest_key.as_slice() {
+            return Ok(());
+        }
+        run.row(true)?;
+        pending_bytes += (key.len() + value.len()) as u64;
+        match (raw::pending_row(i.id, key), raw::decode_pending(value)) {
+            (Ok(row), Ok(terms)) => {
+                pending.extend(terms.into_iter().map(|(term, v)| (term.into_bytes(), row, v)));
+                Ok(())
+            }
+            _ => malformed(run, IssueClass::Derived, key, Some(i.id), None, "text pending entry is malformed"),
+        }
+    })?;
+    pending.sort_unstable();
+    run.mismatch(
+        IssueClass::Derived,
+        &manifest_key,
+        Some(i.id),
+        None,
+        Some(&manifest.pending_bytes.to_be_bytes()),
+        Some(&pending_bytes.to_be_bytes()),
+        "text pending byte count",
+    )?;
+
+    // Run 0: the word list (checked for shape here, read by key below) and
+    // the recent words (held in memory, as a reader holds them).
+    let mut recent: Vec<Vec<u8>> = Vec::new();
+    let zero = raw::run_prefix(i.id, 0);
+    let end = prefix_end(&zero);
+    visit(&source, &zero, end.as_deref(), |key, value| {
+        run.row(true)?;
+        let good = match key.get(zero.len()) {
+            Some(&raw::WORDS) => key.last() == Some(&0) && key.len() > zero.len() + 1 && value.is_empty(),
+            Some(&raw::RECENT) => match raw::decode_words(value) {
+                Ok(words) => {
+                    recent.extend(words);
+                    true
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        if good {
+            Ok(())
+        } else {
+            malformed(run, IssueClass::Derived, key, Some(i.id), None, "text word list entry is malformed")
+        }
+    })?;
+    recent.sort_unstable();
+
+    let live = raw::live_runs(&manifest);
+    let mut passes: Vec<RunPass> = live.iter().map(|(no, _)| RunPass::new(i.id, *no)).collect();
+    let mut at_pending = 0usize;
+    let mut found = 0u64;
+    let mut term: Vec<u8> = Vec::new();
+    let mut listed: Option<Vec<u8>> = None;
+    loop {
+        // The lowest `(term, row)` any source stands on.
+        let mut lowest: Option<u64> = None;
+        let mut any = false;
+        for pass in passes.iter_mut() {
+            if let Some((t, row, _)) = pass.head(run, i)? {
+                if !any || (t, row) < (term.as_slice(), lowest.unwrap_or(u64::MAX)) {
+                    term.clear();
+                    term.extend_from_slice(t);
+                    lowest = Some(row);
+                    any = true;
+                }
+            }
+        }
+        let mut in_run = any;
+        if let Some((t, row, _)) = pending.get(at_pending) {
+            if !any || (t.as_slice(), *row) < (term.as_slice(), lowest.unwrap_or(u64::MAX)) {
+                term.clear();
+                term.extend_from_slice(t);
+                lowest = Some(*row);
+                any = true;
+                in_run = false;
+            }
+        }
+        let Some(row) = lowest.filter(|_| any) else {
+            break;
+        };
+        run.row(true)?;
+        // Oldest source first. `live_before` is whether the newest posting
+        // older than the one looked at is a live one.
+        let mut live_before = false;
+        let mut newest = 0u32;
+        for pass in passes.iter_mut() {
+            let v = match pass.head(run, i)? {
+                Some((t, r, v)) if t == term.as_slice() && r == row => v,
+                _ => continue,
+            };
+            in_run = true;
+            run.mismatch(
+                IssueClass::Derived,
+                &raw::block_key(i.id, pass.no, &term, row),
+                Some(i.id),
+                Some(EntityId { collection: i.collection, sequence: row }),
+                Some(&[(v & 1) as u8]),
+                Some(&[u8::from(live_before)]),
+                "text posting carry flag",
+            )?;
+            pass.take(run, i, &term, v)?;
+            live_before = v >> 1 != 0;
+            newest = v >> 1;
+        }
+        if let Some((t, r, v)) = pending.get(at_pending) {
+            if t.as_slice() == term.as_slice() && *r == row {
+                let mut key = manifest_key.clone();
+                key.extend(ordered(row));
+                run.mismatch(
+                    IssueClass::Derived,
+                    &key,
+                    Some(i.id),
+                    Some(EntityId { collection: i.collection, sequence: row }),
+                    Some(&[(v & 1) as u8]),
+                    Some(&[u8::from(live_before)]),
+                    "text posting carry flag",
+                )?;
+                newest = v >> 1;
+                at_pending += 1;
+            }
+        }
+        // A term of a run must be reachable by a walk over the words.
+        if in_run && listed.as_deref() != Some(term.as_slice()) {
+            listed = Some(term.clone());
+            if recent.binary_search(&term).is_err() {
+                let key = raw::words_key(i.id, &term);
+                let actual = run.read(&key)?;
+                run.mismatch(
+                    IssueClass::Derived,
+                    &key,
+                    Some(i.id),
+                    None,
+                    actual.as_deref(),
+                    Some(&[]),
+                    "text word list lacks a term of a run",
+                )?;
+            }
+        }
+        if newest == 0 {
+            continue;
+        }
+        found += 1;
+        let Ok(text) = std::str::from_utf8(&term) else {
+            malformed(run, IssueClass::Derived, &raw::words_key(i.id, &term), Some(i.id), None, "text run term is not UTF-8")?;
+            continue;
+        };
+        if let Some((id, l, source_row)) = primary_field(run, i, row)? {
+            let expected = match field(&l, &source_row, &i.field)? {
+                crate::dense_v3::FieldValue::Inline(Value::String(s)) => {
+                    crate::index::text::analyze_value(i, &s)?.terms.get(text).copied()
+                }
+                _ => None,
+            };
+            let mut key = crate::index::text::index_prefix(crate::index::text::POSTING, i.id);
+            key.extend_from_slice(&term);
+            key.push(0);
+            key.extend(ordered(row));
+            run.mismatch(
+                IssueClass::Derived,
+                &key,
+                Some(i.id),
+                Some(id),
+                Some(&newest.to_be_bytes()),
+                expected.as_ref().map(|n| n.to_be_bytes()).as_ref().map(|b| b.as_slice()),
+                "extra/mismatched text posting",
+            )?;
+        }
+    }
+    // Each run: its last term, no dictionary entry beyond its postings, and
+    // the size the manifest states.
+    for (pass, (no, bytes)) in passes.iter_mut().zip(&live) {
+        pass.close_term(run, i)?;
+        if let Some((extra, _, _)) = pass.entry(run, i)? {
+            malformed(
+                run,
+                IssueClass::Derived,
+                &raw::dictionary_key(i.id, *no, &extra),
+                Some(i.id),
+                None,
+                "text run dictionary has a term the run has no posting for",
+            )?;
+            while pass.entry(run, i)?.is_some() {}
+        }
+        run.mismatch(
+            IssueClass::Derived,
+            &raw::run_prefix(i.id, *no),
+            Some(i.id),
+            None,
+            Some(&bytes.to_be_bytes()),
+            Some(&pass.bytes.to_be_bytes()),
+            "text run size in the manifest",
+        )?;
+    }
+    // Runs no reader reads (a merge's output so far, retired runs being
+    // deleted): what is there must decode.
+    let others = raw::other_runs(&manifest);
+    for no in &others {
+        let prefix = raw::run_prefix(i.id, *no);
+        let blocks = raw::blocks_prefix(i.id, *no);
+        let end = prefix_end(&prefix);
+        visit(&source, &prefix, end.as_deref(), |key, value| {
+            run.row(true)?;
+            let good = if has_prefix(key, &blocks) {
+                raw::decode_block(value).is_ok()
+            } else {
+                raw::decode_dictionary(value).is_ok()
+            };
+            if good {
+                Ok(())
+            } else {
+                malformed(run, IssueClass::Derived, key, Some(i.id), None, "text run entry is malformed")
+            }
+        })?;
+    }
+    // Nothing lies under a run number the manifest does not name.
+    let mut known: Vec<u64> = live.iter().map(|(no, _)| *no).chain(others).chain([0]).collect();
+    known.sort_unstable();
+    known.dedup();
+    let all = raw::runs_prefix(i.id);
+    let mut from = all.clone();
+    for no in &known {
+        let prefix = raw::run_prefix(i.id, *no);
+        if let Some((key, _)) = first_entry(run, &from, Some(&prefix))? {
+            malformed(run, IssueClass::Derived, &key, Some(i.id), None, "text run entry belongs to no run of the manifest")?;
+        }
+        match prefix_end(&prefix) {
+            Some(next) => from = next,
+            None => return Ok(()),
+        }
+    }
+    let end = prefix_end(&all);
+    if let Some((key, _)) = first_entry(run, &from, end.as_deref())? {
+        malformed(run, IssueClass::Derived, &key, Some(i.id), None, "text run entry belongs to no run of the manifest")?;
+    }
+    let expected = run.text_expected.get(&i.id.0).copied().unwrap_or(0);
+    run.mismatch(
+        IssueClass::Derived,
+        &manifest_key,
+        Some(i.id),
+        None,
+        Some(&found.to_be_bytes()),
+        Some(&expected.to_be_bytes()),
+        "text postings in the index against the terms the rows hold",
+    )
+}
+
 fn verify_text_actual<F: FnMut(&VerificationIssue)>(run: &mut Run<F>, i: &IndexInfo) -> Result<()> {
+    if run.text_runs(i)? {
+        verify_text_runs(run, i)?;
+    }
     let p = crate::index::text::index_prefix(crate::index::text::POSTING, i.id);
     let end = prefix_end(&p);
     let source = run.reader.clone();

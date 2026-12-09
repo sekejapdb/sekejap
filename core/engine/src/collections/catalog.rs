@@ -1106,17 +1106,33 @@ pub(super) fn validate_catalog(
             }
         }
     }
-    if !h.is_some_and(|header| {
+    let segment_bit = h.is_some_and(|header| {
         header.features & crate::index::text::segments::SEGMENT_FEATURE != 0
-    }) {
-        for tag in [
-            crate::index::text::segments::SEGMENT,
-            crate::index::text::segments::NORM_BLOCK,
-        ] {
+    });
+    // Packed norm blocks are written by the head tier's late build (segment
+    // bit) and by every build of the runs form (runs bit).
+    let run_bit =
+        h.is_some_and(|header| header.features & crate::index::text::runs::RUN_FEATURE != 0);
+    for (tag, admitted) in [
+        (crate::index::text::segments::SEGMENT, segment_bit),
+        (crate::index::text::segments::NORM_BLOCK, segment_bit || run_bit),
+    ] {
+        if admitted {
+            continue;
+        }
+        if let Some(row) = s.range(&[tag])?.next() {
+            let (key, _) = row?;
+            if key.first() == Some(&tag) {
+                return Err(corrupt("text segments without feature admission"));
+            }
+        }
+    }
+    if !h.is_some_and(|header| header.features & crate::index::text::runs::RUN_FEATURE != 0) {
+        for tag in crate::index::text::runs::TAGS {
             if let Some(row) = s.range(&[tag])?.next() {
                 let (key, _) = row?;
                 if key.first() == Some(&tag) {
-                    return Err(corrupt("text segments without feature admission"));
+                    return Err(corrupt("text runs without feature admission"));
                 }
             }
         }

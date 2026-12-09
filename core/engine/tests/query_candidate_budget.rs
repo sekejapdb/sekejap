@@ -30,6 +30,21 @@ use std::{
     ops::Bound,
 };
 
+/// While it lives, text indexes this process creates take the head-tier
+/// form, whose costs this test pins. The setting is removed when it drops.
+struct HeadTierForm;
+impl HeadTierForm {
+    fn pin() -> Self {
+        std::env::set_var("SEKEJAP_TEXT_RUNS", "0");
+        Self
+    }
+}
+impl Drop for HeadTierForm {
+    fn drop(&mut self) {
+        std::env::remove_var("SEKEJAP_TEXT_RUNS");
+    }
+}
+
 thread_local! {
     static TRACK: Cell<bool> = const { Cell::new(false) };
     static COUNT: Cell<usize> = const { Cell::new(0) };
@@ -436,8 +451,18 @@ fn an_id_ordered_page_is_returned_in_id_order_without_a_heap() {
 /// bytes are dropped.
 #[test]
 fn a_bm25_page_allocates_little_per_document() {
+    // Both forms of the full-text index. The runs form cost 6.13 allocations
+    // per document here when it was first measured (2026-12-08).
+    for runs in [false, true] {
+        bm25_page_allocations(runs);
+    }
+}
+
+fn bm25_page_allocations(runs: bool) {
+    let _form = (!runs).then(HeadTierForm::pin);
     let temp = tempfile::tempdir().unwrap();
     let fixture = fixture(temp.path());
+    assert_eq!(fixture.db.text_index_has_runs(fixture.note).unwrap(), runs);
     let filters = [QueryFilter::Text {
         index: fixture.note,
         query: "junction",
@@ -452,11 +477,56 @@ fn a_bm25_page_allocates_little_per_document() {
     assert!(expected > 300, "the fixture must have a real answer");
     let (found, allocations, _) = counted(|| drain(&fixture, &filters, order(), Projection::Ids));
     assert_eq!(found, expected);
-    assert!(
-        allocations < found * 3,
-        "{allocations} allocations for {found} documents: {:.2} per document, and it was five",
+    eprintln!(
+        "runs form {runs}: {allocations} allocations for {found} documents, {:.2} per document",
         allocations as f64 / found as f64
     );
+    assert!(
+        allocations < found * 3,
+        "runs form {runs}: {allocations} allocations for {found} documents: {:.2} per document, and it was five",
+        allocations as f64 / found as f64
+    );
+}
+
+/// A BM25 page reads each scored document's length from pages it already
+/// holds, in either form of the full-text index.
+///
+/// Every matching document is scored, and a score needs the document's
+/// length. The head-tier form packs the lengths of thousands of documents
+/// into one value. The runs form keeps one key per document; read with a
+/// point lookup each, that was one root-to-leaf descent per scored document,
+/// which on a 50,000-row table made a top-10 BM25 query five times slower
+/// than the head-tier form (battle50k `text_top10`, 2026-12-08).
+#[test]
+fn a_bm25_page_reads_few_pages_per_document_in_either_form() {
+    for runs in [false, true] {
+        let _form = (!runs).then(HeadTierForm::pin);
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = fixture(temp.path());
+        assert_eq!(fixture.db.text_index_has_runs(fixture.note).unwrap(), runs);
+        let filters = [QueryFilter::Text {
+            index: fixture.note,
+            query: "junction",
+            matching: TextMatch::Any,
+        }];
+        let order = || QueryOrder::Bm25 {
+            index: fixture.note,
+            query: "junction",
+            matching: TextMatch::Any,
+        };
+        let expected = drain(&fixture, &filters, order(), Projection::Ids);
+        assert!(expected > 300, "the fixture must have a real answer");
+        let before = fixture.db.pool_accesses().unwrap();
+        let found = drain(&fixture, &filters, order(), Projection::Ids);
+        let accesses = fixture.db.pool_accesses().unwrap() - before;
+        assert_eq!(found, expected);
+        let per = accesses as f64 / found as f64;
+        eprintln!("runs form {runs}: {accesses} pager accesses for {found} documents, {per:.2} per document");
+        assert!(
+            per < 0.5,
+            "runs form {runs}: {accesses} pager accesses for {found} documents: {per:.2} per document"
+        );
+    }
 }
 
 /// The scores themselves do not move when the corpus half of them is lifted
@@ -788,8 +858,18 @@ fn batched_row_reads_keep_pages_disjoint_complete_and_limited() {
 /// allocations and 8.0 pager accesses per candidate on the 20,000-row bench.
 #[test]
 fn a_phrase_scans_the_row_without_a_descent_or_a_term_map() {
+    // Both forms of the full-text index. The runs form cost 3.06 pager
+    // accesses per candidate here when it was first measured (2026-12-08).
+    for runs in [false, true] {
+        phrase_rescan_cost(runs);
+    }
+}
+
+fn phrase_rescan_cost(runs: bool) {
+    let _form = (!runs).then(HeadTierForm::pin);
     let temp = tempfile::tempdir().unwrap();
     let f = q4_fixture(temp.path());
+    assert_eq!(f.db.text_index_has_runs(f.note).unwrap(), runs);
     let phrase = [QueryFilter::Text {
         index: f.note,
         query: "railway signal",
@@ -824,13 +904,16 @@ fn a_phrase_scans_the_row_without_a_descent_or_a_term_map() {
     let extra_accesses = accesses.saturating_sub(base_accesses) as f64 / candidates as f64;
     let extra_allocations =
         allocations.saturating_sub(base_allocations) as f64 / candidates as f64;
+    eprintln!(
+        "runs form {runs}: phrase re-read {extra_accesses:.2} pager accesses and {extra_allocations:.2} allocations per candidate"
+    );
     assert!(
         extra_accesses <= 1.0,
-        "the phrase re-read cost {extra_accesses:.2} pager accesses per candidate beyond its posting walk"
+        "runs form {runs}: the phrase re-read cost {extra_accesses:.2} pager accesses per candidate beyond its posting walk"
     );
     assert!(
         extra_allocations <= 2.0,
-        "the phrase re-read cost {extra_allocations:.2} allocations per candidate beyond its posting walk"
+        "runs form {runs}: the phrase re-read cost {extra_allocations:.2} allocations per candidate beyond its posting walk"
     );
 }
 

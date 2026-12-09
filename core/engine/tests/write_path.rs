@@ -38,7 +38,9 @@ fn pinned_reader_grows_wal_until_cap_then_refuses_cleanly_and_recovers() {
     let old = Database::open_snapshot(&path, config).unwrap();
     let mut first_refusal: Option<(usize, usize)> = None;
     let mut p0000_committed_revision = 0i64;
-    'pinned: for cycle in 1..=12 {
+    // As many cycles as it takes to fill the WAL allowance: 12 were enough
+    // with whole-page frames; change records fill it more slowly.
+    'pinned: for cycle in 1..=2000 {
         doc["revision"] = json!(cycle);
         for i in 0..1024 {
             match db.put(c, &format!("p{i:04}"), &doc) {
@@ -90,7 +92,7 @@ fn pinned_reader_grows_wal_until_cap_then_refuses_cleanly_and_recovers() {
     // next commit once no reader lags). Do not call checkpoint: a writer at the
     // cap recovers when no reader is pinned. Remaining cycles complete under the cap.
     drop(old);
-    for cycle in refused_cycle..=12 {
+    for cycle in refused_cycle..=refused_cycle.max(12) {
         doc["revision"] = json!(cycle);
         for i in 0..1024 {
             db.put(c, &format!("p{i:04}"), &doc).unwrap();

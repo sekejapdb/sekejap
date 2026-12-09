@@ -65,6 +65,22 @@ pub mod internal {
             crate::supportive::header::pin_legacy(self.0);
         }
     }
+
+    /// For a test that reads, edits or counts whole-page WAL frames: while
+    /// the guard lives, databases THIS THREAD creates keep whole-page frames
+    /// in their WAL, as every database did before change records. The pin is
+    /// per thread, and the pin before it is restored when it drops.
+    pub struct WalFrames(Option<bool>);
+    impl WalFrames {
+        pub fn pin() -> Self {
+            Self(crate::pagewal::pin_wal_records(Some(false)))
+        }
+    }
+    impl Drop for WalFrames {
+        fn drop(&mut self) {
+            crate::pagewal::pin_wal_records(self.0);
+        }
+    }
 }
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

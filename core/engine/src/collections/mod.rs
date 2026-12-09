@@ -421,6 +421,12 @@ pub struct Database {
     /// held exclusively, which is the same argument `graph_header_cache`
     /// above rests on.
     index_cache: RefCell<Vec<(catalog::IndexId, catalog::IndexInfo)>>,
+    /// What this handle has read about each text index in the runs form
+    /// (`index::text::runs::view`). Emptied wherever `index_cache` is.
+    pub(crate) text_runs_cache:
+        RefCell<Vec<(catalog::IndexId, Option<std::sync::Arc<crate::index::text::runs::Cached>>)>>,
+    /// See `Database::set_text_index_form`.
+    pub(crate) text_form: Option<bool>,
     /// One collection's index descriptors, kept for the length of a RUN of
     /// writes rather than re-read per row.
     ///
@@ -1127,7 +1133,8 @@ fn decode_limits(b: &[u8]) -> Result<ResourceLimits> {
 /// ([`crate::index::text::TRIGRAM_FEATURE`]).
 /// `0x1000000` entity FOREIGN KEYS -- a column rule with a REFERENCES target
 /// ([`column_rules::FK_CONSTRAINT_FEATURE`]).
-/// The mask is therefore `0x1ffffff`.
+/// `0x2000000` text RUNS, 0.21.0 ([`crate::index::text::runs::RUN_FEATURE`]).
+/// The mask is therefore `0x3ffffff`.
 /// Every one is additive: set in the same transaction as the first record
 /// that uses it, never cleared, and a file that declares a bit outside this
 /// mask is refused as `Unsupported` at admission (Law 8).
@@ -1146,6 +1153,7 @@ pub const SUPPORTED_LOGICAL_FEATURES: u64 = 1
     | crate::index::spatial::point::SPATIAL_FEATURE
     | crate::index::text::TEXT_FEATURE
     | crate::index::text::segments::SEGMENT_FEATURE
+    | crate::index::text::runs::RUN_FEATURE
     | crate::index::vector::quantized::QUANTIZED_VECTOR_FEATURE
     | catalog::INDEX_TREE_FEATURE
     | catalog::EXPRESSION_FEATURE
@@ -1499,6 +1507,8 @@ impl Database {
             supportive: None,
             graph_header_cache: Cell::new(None),
             index_cache: RefCell::new(Vec::new()),
+            text_runs_cache: RefCell::new(Vec::new()),
+            text_form: None,
             index_list_cache: RefCell::new(None),
             index_list_generation: Cell::new(0),
             allocated: BTreeMap::new(),
@@ -1740,6 +1750,7 @@ impl Database {
         // Every mutation this handle makes passes here, and a descriptor
         // rewrite is one of them. See `index_cache`.
         self.index_cache.borrow_mut().clear();
+        self.text_runs_cache.borrow_mut().clear();
         Ok(&mut self.store)
     }
     /// Announce that a descriptor or the index registry has just been
@@ -3259,6 +3270,7 @@ impl Database {
         *self.layout_cache.borrow_mut() = None;
         self.graph_header_cache.set(None);
         self.index_cache.borrow_mut().clear();
+        self.text_runs_cache.borrow_mut().clear();
         self.index_descriptors_changed();
         // A rollback rewinds the allocator, so a sequence handed out before it
         // can be handed out again. Everything the map claims about those ids
@@ -3818,7 +3830,7 @@ mod tests {
     /// a new family bit fails this test until every reporter is updated.
     #[test]
     fn supported_logical_feature_mask_is_the_only_definition() {
-        assert_eq!(SUPPORTED_LOGICAL_FEATURES, 0x1ffffff);
+        assert_eq!(SUPPORTED_LOGICAL_FEATURES, 0x3ffffff);
         let header = |features| {
             header_bytes(HeaderInfo {
                 next_collection: 1,
@@ -3839,7 +3851,7 @@ mod tests {
                 .indexes
                 .unwrap()
                 .features,
-            0x1ffffff
+            0x3ffffff
         );
         // A bit outside the mask is a future family: refused whole, and as
         // Unsupported rather than corruption, because the bytes are intact.
@@ -3852,8 +3864,8 @@ mod tests {
         // `0x800000`, entity foreign keys `0x1000000`) the first unclaimed bit
         // is `0x2000000`, so that is the probe.
         assert!(matches!(
-            parse_header(&header(SUPPORTED_LOGICAL_FEATURES | 0x2000000)),
-            Err(Error::Unsupported(m)) if m.contains("0x3ffffff")
+            parse_header(&header(SUPPORTED_LOGICAL_FEATURES | 0x4000000)),
+            Err(Error::Unsupported(m)) if m.contains("0x7ffffff")
         ));
     }
     /// Law 8 for the live row count, the same shape the declared-type bit's
@@ -3887,7 +3899,7 @@ mod tests {
         // too. `0x1000000` is entity foreign keys now, so the probe is
         // `0x2000000`.
         assert!(matches!(
-            admit_features(1 | 0x2000000, SUPPORTED_LOGICAL_FEATURES),
+            admit_features(1 | 0x4000000, SUPPORTED_LOGICAL_FEATURES),
             Err(Error::Unsupported(_))
         ));
     }

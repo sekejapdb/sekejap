@@ -126,6 +126,12 @@ struct Compiler<'a> {
     /// several point reads per index); a statement with five predicates on
     /// one collection used to pay it five times.
     index_lists: std::cell::RefCell<Vec<(CollectionId, Vec<IndexInfo>)>>,
+    /// The catalog record of each collection this statement names, read ONCE
+    /// per statement. Each read clones the record; an INSERT of seven columns
+    /// read it for every column, which was most of the time of a one-row
+    /// INSERT. Compiling holds the database read-only, so the record cannot
+    /// change while this lives.
+    infos: std::cell::RefCell<Vec<(CollectionId, std::rc::Rc<sekejap_core::collections::CollectionInfo>)>>,
     /// The budget and the cancellation this statement's caller handed in.
     ///
     /// COMPILING is not free here: a semi-join's set is built while the
@@ -167,6 +173,7 @@ pub(crate) fn compile(
 ) -> SqlResult2<(Plan, bind::Rebind)> {
     let mut compiler = Compiler {
         index_lists: std::cell::RefCell::new(Vec::new()),
+        infos: std::cell::RefCell::new(Vec::new()),
         rewrites: Vec::new(),
         row_functions: Vec::new(),
         search_leaf: None,
@@ -675,8 +682,18 @@ impl Compiler<'_> {
 
     // ── the catalog ──────────────────────────────────────────────────────
 
+    /// The catalog record of `c`, read once per statement.
+    fn info(&self, c: CollectionId) -> SqlResult2<std::rc::Rc<sekejap_core::collections::CollectionInfo>> {
+        if let Some((_, info)) = self.infos.borrow().iter().find(|(id, _)| *id == c) {
+            return Ok(info.clone());
+        }
+        let info = std::rc::Rc::new(self.db.collection_info(c).map_err(SqlError::from)?);
+        self.infos.borrow_mut().push((c, info.clone()));
+        Ok(info)
+    }
+
     fn kind_of(&self, c: CollectionId, field: &str) -> SqlResult2<Kind> {
-        let info = self.db.collection_info(c).map_err(SqlError::from)?;
+        let info = self.info(c)?;
         info.layout
             .fields
             .iter()
@@ -692,7 +709,7 @@ impl Compiler<'_> {
     /// ordinary integer comparison, and what makes a projected column print
     /// back as an ISO string.
     fn declared_of(&self, c: CollectionId, field: &str) -> SqlResult2<Option<String>> {
-        let info = self.db.collection_info(c).map_err(SqlError::from)?;
+        let info = self.info(c)?;
         Ok(info
             .declared
             .iter()
@@ -712,7 +729,7 @@ impl Compiler<'_> {
     }
 
     fn declared_fields(&self, c: CollectionId) -> SqlResult2<Vec<String>> {
-        let info = self.db.collection_info(c).map_err(SqlError::from)?;
+        let info = self.info(c)?;
         Ok(info
             .layout
             .fields

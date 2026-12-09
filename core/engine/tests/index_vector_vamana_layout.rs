@@ -302,6 +302,10 @@ fn one_insert_dirties_the_edges_and_not_the_codes_however_wide_the_vector_is() {
     // descriptor replica, a statistics record at its 0.18 key): pinned to
     // that format. A Register file's are `supportive::*_tests`.
     let _pin = sekejap_core::internal::LegacyFormat::pin();
+    // The WAL bytes of one insert stand here for the pages it dirtied, which
+    // is what whole-page frames count. Change records count the bytes that
+    // changed, and a wide vector is itself more bytes.
+    let _frames = sekejap_core::internal::WalFrames::pin();
     let mut measured = Vec::new();
     for (dim, rows) in [(NARROW, 800usize), (WIDE, 400usize)] {
         let temp = tempfile::tempdir().unwrap();

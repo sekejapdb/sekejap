@@ -731,6 +731,8 @@ fn sql_drop_table_if_exists_and_cascade_end_to_end() {
 
 #[test]
 fn the_drop_removes_exactly_the_collections_records_and_nothing_else() {
+    // The oracle below names the key tags of the head-tier text index form.
+    std::env::set_var("SEKEJAP_TEXT_RUNS", "0");
     // The classifier names the 0.18 metadata keyspaces by tag: pinned to
     // that format.
     let _pin = sekejap_core::internal::LegacyFormat::pin();

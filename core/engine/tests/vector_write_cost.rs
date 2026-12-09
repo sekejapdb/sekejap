@@ -251,6 +251,8 @@ fn a_bulk_write_into_live_vector_indexes_answers_the_brute_force_top_ten() {
 
 #[test]
 fn the_index_maintenance_of_a_bulk_write_writes_exactly_what_it_wrote_before() {
+    // The frozen numbers below are whole-page frames.
+    let _frames = sekejap_core::internal::WalFrames::pin();
     // L2. The write path stopped READING the index registry per row and
     // stopped probing for an entry a fresh entity id cannot have. Neither is
     // a write, so the frames and bytes one batch appends must be the numbers

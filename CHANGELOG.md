@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.21.0
+
+Smaller saves. A database created by this release stores two things in a new
+form. A database created by 0.20.x opens unchanged and keeps its WAL form and
+its existing full-text indexes; a full-text index created in it from now on
+takes the new form. 0.20.x refuses a file that holds either new form before
+it reads or changes a byte (new feature bits). Note the wording of that
+refusal: for the new WAL form 0.20.x reports a WAL error, "unsupported
+required page-WAL features"; for a new full-text index, "needs a newer
+sekejap". Neither is damage, and neither should be repaired.
+
+- **The WAL keeps change records.** After the first change to a page since
+  the last checkpoint, a save writes the bytes that changed instead of the
+  whole 4 KiB page, and a commit record is 48 bytes instead of a page. On a
+  Raspberry Pi 5, 1,000 saves of one small row each wrote 1.0 MB of WAL
+  instead of 21.3 MB. A page is written whole again after 16 change records,
+  so reading a page from the WAL stays bounded.
+- **Full-text indexes keep their postings in runs.** A save writes one entry
+  per row with all of its words instead of two B-tree entries per word, and
+  the entries are flushed into sorted runs that merge in the background. Saves
+  of rows with long text write a fraction of the log they did and reach the
+  16 MiB per-save allowance much later. On 50,000 rows saved into a table
+  that already has the index (Mac): loading took 2.0 s instead of 13.6 s, and
+  a BM25 top 10 takes 4.2 ms instead of 16.5 ms. An index built over existing
+  rows reads as fast as before.
+- **Rollback and readers no longer read the whole WAL.** A rollback restores
+  the committed state the writer holds; a reader opened beside a writer of
+  the same process takes the writer's committed page list. Both took time in
+  proportion to the WAL before: a reader open went from 8 ms to 0.3 ms with
+  12.7 MiB of WAL, a rollback from up to 109 ms to about 11 ms (Mac). Readers
+  in another process, and opening after a crash, still read the WAL.
+- **SQL `INSERT` is faster.** The statement compiler read a table's catalog
+  record once per column; it reads it once per statement. 31 to 20
+  microseconds per inserted row (Mac, seven columns).
+
 ## 0.20.1
 
 A fix for service mode. No format change: a 0.20.0 database opens unchanged.

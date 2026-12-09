@@ -597,6 +597,9 @@ fn the_crate_names_disk_format_two_and_every_page_it_writes_carries_it() {
         db.put(("posts", &format!("p{n:05}") as &str), &document(n))
             .expect("put");
     }
+    // The rows are in the WAL until a checkpoint copies their pages into the
+    // data file. 400 small saves do not fill the WAL far enough to start one.
+    db.checkpoint().expect("checkpoint");
     drop(db);
 
     let data = std::fs::read(tmp.path().join("data")).expect("read data file");

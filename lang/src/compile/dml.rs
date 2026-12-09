@@ -30,7 +30,7 @@ impl Compiler<'_> {
         // column; else the key's DEFAULT, minted per row when it runs; else
         // the INSERT has no key, which is PostgreSQL's 23502 -- never a guess
         // at the first column.
-        let spec = self.db.collection_info(c).map_err(SqlError::from)?.key;
+        let spec = self.info(c)?.key.clone();
         let named = spec.as_ref().and_then(|k| k.column.clone());
         let key_at = match columns.iter().position(|name| is_key_column(name)) {
             Some(at) => Some(at),
@@ -171,7 +171,7 @@ impl Compiler<'_> {
         // Where the key comes from: `_key` or the named PRIMARY KEY among the
         // columns, else the key's DEFAULT minted per row. The same rule the
         // VALUES INSERT follows.
-        let spec = self.db.collection_info(c).map_err(SqlError::from)?.key;
+        let spec = self.info(c)?.key.clone();
         let named = spec.as_ref().and_then(|k| k.column.clone());
         let key_at = match columns.iter().position(|name| is_key_column(name)) {
             Some(at) => Some(at),
@@ -650,12 +650,7 @@ impl Compiler<'_> {
 impl Compiler<'_> {
     /// The column a `PRIMARY KEY` declaration made the row's key, if one did.
     fn declared_key_column(&self, c: CollectionId) -> SqlResult2<Option<String>> {
-        Ok(self
-            .db
-            .collection_info(c)
-            .map_err(SqlError::from)?
-            .key
-            .and_then(|k| k.column))
+        Ok(self.info(c)?.key.as_ref().and_then(|k| k.column.clone()))
     }
 }
 

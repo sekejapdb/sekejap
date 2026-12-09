@@ -72,7 +72,16 @@ fn verify(p:&Path,required:Option<u8>){
 
 #[test]
 fn io_failure_at_each_commit_and_checkpoint_boundary(){
+    // Both WAL forms: change records (new databases) and whole-page frames
+    // (every database created before them).
+    for records in [true,false]{
+        let _frames=(!records).then(crate::internal::WalFrames::pin);
+        io_failure_cases(records);
+    }
+}
+fn io_failure_cases(records:bool){
     let temp=tempfile::tempdir().unwrap();let base=temp.path().join("base");seed(&base);
+    assert_eq!(crate::pagewal::has_wal_records(&base).unwrap(),records);
     let mut cases=0;
     for checkpoint in [false,true]{
         let control=temp.path().join(format!("control-{checkpoint}"));fs::create_dir(&control).unwrap();
@@ -100,7 +109,7 @@ fn io_failure_at_each_commit_and_checkpoint_boundary(){
             verify(&p,if checkpoint{Some(2)}else{None});cases+=1;
         }}
     }
-    println!("IO_FAILURE_CASES={cases}; REOPEN_CHECKS={}",cases*2);
+    println!("records={records}: IO_FAILURE_CASES={cases}; REOPEN_CHECKS={}",cases*2);
 }
 
 #[test]
@@ -132,6 +141,9 @@ fn successful_but_dropped_data_write_preserves_committed_wal(){
 
 #[test]
 fn checksum_valid_stale_wal_frame_cannot_serve_a_snapshot_or_checkpoint(){
+    // It builds a frame by hand; the record form has its own test of this
+    // (`record_tests`).
+    let _frames=crate::internal::WalFrames::pin();
     let temp=tempfile::tempdir().unwrap();let p=temp.path().join("db");seed(&p);
     let original_data=fs::read(p.join("data")).unwrap();
     let mut s=PageWalStore::open(&p,false,32<<10).unwrap();

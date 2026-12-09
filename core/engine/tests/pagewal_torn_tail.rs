@@ -58,6 +58,8 @@ fn refuses_unchanged(p: &Path) {
 
 #[test]
 fn a_torn_tail_after_the_last_commit_is_the_end_of_the_log() {
+    // This test reads the WAL as whole-page frames.
+    let _frames = sekejap_core::internal::WalFrames::pin();
     for torn in ["zeros", "half written"] {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("db");
@@ -80,6 +82,8 @@ fn a_torn_tail_after_the_last_commit_is_the_end_of_the_log() {
 
 #[test]
 fn a_landed_frame_that_is_damaged_refuses() {
+    // This test reads the WAL as whole-page frames.
+    let _frames = sekejap_core::internal::WalFrames::pin();
     let t = tempfile::tempdir().unwrap();
     let p = t.path().join("db");
     let committed = seed(&p);
@@ -93,6 +97,8 @@ fn a_landed_frame_that_is_damaged_refuses() {
 
 #[test]
 fn damage_followed_by_a_valid_frame_refuses() {
+    // This test reads the WAL as whole-page frames.
+    let _frames = sekejap_core::internal::WalFrames::pin();
     let t = tempfile::tempdir().unwrap();
     let p = t.path().join("db");
     let committed = seed(&p);
@@ -106,6 +112,8 @@ fn damage_followed_by_a_valid_frame_refuses() {
 
 #[test]
 fn damage_inside_the_committed_prefix_refuses() {
+    // This test reads the WAL as whole-page frames.
+    let _frames = sekejap_core::internal::WalFrames::pin();
     let t = tempfile::tempdir().unwrap();
     let p = t.path().join("db");
     let mut wal = seed(&p);

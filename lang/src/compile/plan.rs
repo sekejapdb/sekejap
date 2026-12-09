@@ -1937,7 +1937,15 @@ fn reindex_one(db: &mut Database, old: IndexId) -> SqlResult2<()> {
         while !db.drop_index_step(stale.id, 256)? {}
         db.commit()?;
     }
-    build_index(db, c, &temporary, &compiled_index_of(&info))?;
+    // A text index is rebuilt in the form it already has: REINDEX is
+    // maintenance, and must not change the file's feature word (Law 8).
+    if info.family == IndexFamily::Text {
+        let form = db.text_index_has_runs(old)?;
+        db.set_text_index_form(Some(form));
+    }
+    let built = build_index(db, c, &temporary, &compiled_index_of(&info));
+    db.set_text_index_form(None);
+    built?;
     let new = db
         .list_indexes(c)?
         .into_iter()

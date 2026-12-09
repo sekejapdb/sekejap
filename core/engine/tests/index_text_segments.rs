@@ -26,6 +26,8 @@ const NORM_BLOCK_TAG: u8 = 0x7b;
 const TEXT_TAGS: [u8; 6] = [0x75, 0x76, 0x77, 0x78, SEGMENT_TAG, NORM_BLOCK_TAG];
 
 fn cfg() -> Config {
+    // This file pins the bytes of the head-tier text index form.
+    std::env::set_var("SEKEJAP_TEXT_RUNS", "0");
     Config {
         budget_bytes: 1 << 20,
         io: IoMode::Buffered,
@@ -383,7 +385,7 @@ fn the_packed_tier_is_admitted_only_behind_its_own_feature_bit() {
     // property graph definitions took 0x400000, to 0x1000000 when
     // trigram indexes took 0x800000, and to 0x2000000 when entity foreign
     // keys took 0x1000000.
-    set_features(&older, 0x2051 | 0x2000000);
+    set_features(&older, 0x2051 | 0x4000000); // 0x2000000 is text runs
     let before = files(&older);
     assert!(matches!(
         Database::open(&older, cfg()),

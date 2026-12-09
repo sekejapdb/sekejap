@@ -76,12 +76,17 @@ fn crash_child(){
 }
 #[test]
 fn checkpoint_process_death_preserves_acknowledged_rows(){
-    let d=dir();for stage in 1..=7{
-        let p=d.path().join(format!("crash-{stage}"));
+    // Both WAL forms: change records (new databases) and whole-page frames
+    // (every database created before them). The child creates the database.
+    let d=dir();for records in ["1","0"]{for stage in 1..=7{
+        let p=d.path().join(format!("crash-{records}-{stage}"));
         let result=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","crash_child","--nocapture"])
-            .env("E4_PAGEWAL_CRASH_PATH",&p).env("E4_PAGEWAL_CRASH_STAGE",stage.to_string()).status().unwrap();
-        assert_eq!(result.code(),Some(86));let s=PageWalStore::open(&p,false,64<<10).unwrap();check(&s,200,2,256);
-    }
+            .env("E4_PAGEWAL_CRASH_PATH",&p).env("E4_PAGEWAL_CRASH_STAGE",stage.to_string())
+            .env("SEKEJAP_WAL_RECORDS",records).status().unwrap();
+        assert_eq!(result.code(),Some(86));
+        assert_eq!(sekejap_core::pagewal::has_wal_records(&p).unwrap(),records=="1");
+        let s=PageWalStore::open(&p,false,64<<10).unwrap();check(&s,200,2,256);
+    }}
 }
 #[test]
 fn lost_wal_truncate_keeps_checkpoint_floor_and_refuses_foreign_identity(){

@@ -1011,6 +1011,8 @@ fn validate_namespaces(source: &SourceView, metadata: &Metadata) -> Result<()> {
                 | crate::index::vector::graph::VAMANA_ENTRY
                 | 0x7e
                 | crate::index::vector::graph::VAMANA_ADJACENCY
+                | crate::index::text::runs::PENDING
+                | crate::index::text::runs::RUN
         ) {
             return Err(Error::Unsupported(format!(
                 "index rebuild does not understand key tag {tag:#x}"

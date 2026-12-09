@@ -3894,20 +3894,26 @@ fn e4sql_case(q: &Queries, kinds: &[String], name: &str, i: usize) -> R<(String,
         // translate through the corpus's key vector (M2-D design Q1), so
         // `e4sql_graph_page` reads the key straight off this column instead
         // of `row.id`.
+        // A quantified MATCH returns one row per PATH: from a place with
+        // three links, `{1,2}` is three one-hop and nine two-hop paths, some
+        // ending at the same place or back at the start. The other arms ask
+        // for the distinct places other than the start (`UNION ... WHERE
+        // d <> seed`), so this arm asks the same with DISTINCT and the same
+        // exclusion. Without them it answered 600 rows where they answer 319.
         "graph_2hop" => {
             let seed = v.text(q.seed_key(i)?);
             format!(
-                "SELECT * FROM GRAPH_TABLE (base MATCH \
+                "SELECT DISTINCT k FROM GRAPH_TABLE (base MATCH \
                  (a IS place WHERE a._key = {seed})-[r:{RELATED}]->{{1,2}}(b IS place) \
-                 RETURN b._key AS k)"
+                 RETURN b._key AS k) WHERE k <> {seed}"
             )
         }
         "graph_2hop_weight" => {
             let seed = v.text(q.seed_key(i)?);
             format!(
-                "SELECT * FROM GRAPH_TABLE (base MATCH \
+                "SELECT DISTINCT k FROM GRAPH_TABLE (base MATCH \
                  (a IS place WHERE a._key = {seed})-[r:{RELATED} WHERE r.weight > 0.5]->{{1,2}}\
-                 (b IS place) RETURN b._key AS k)"
+                 (b IS place) RETURN b._key AS k) WHERE k <> {seed}"
             )
         }
         "graph_2hop_born" => {
@@ -3919,10 +3925,10 @@ fn e4sql_case(q: &Queries, kinds: &[String], name: &str, i: usize) -> R<(String,
             // on the endpoint alone would also admit a two-hop place reached
             // through a middle place outside the window.
             format!(
-                "SELECT * FROM GRAPH_TABLE (base MATCH \
+                "SELECT DISTINCT k FROM GRAPH_TABLE (base MATCH \
                  (a IS place WHERE a._key = {seed})\
                  ((x)-[r:{RELATED}]->(y IS place WHERE y.born >= {lower} AND y.born <= {upper})){{1,2}}\
-                 (b IS place) RETURN b._key AS k)"
+                 (b IS place) RETURN b._key AS k) WHERE k <> {seed}"
             )
         }
         // `ORDER BY w DESC LIMIT {K}` ranked by the reaching edge's property:

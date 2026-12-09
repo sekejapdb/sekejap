@@ -22,12 +22,15 @@
 //! `IoCounters::sync_full_calls` / `sync_data_calls` say which primitive ran.
 use kernel::{btree::{BTree, RangeIter, ReverseRangeIter}, budget::MemoryBudget, io::{self, FileIo, IoMode, Barrier},
     page::{PageMut, PageRef, PageKind}, pool::BufferPool, recover::CandidateReader, store::SyncMode, Error, Result};
-use std::{cell::Cell, collections::BTreeMap, fs::File, path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}}};
+use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, fs::File, path::{Path, PathBuf},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}}};
 
 const PAGE: usize = 4096;
 const FRAME: usize = PAGE + 48;
 const WAL_CAP: u64 = 16 * 1024 * 1024;
+/// Most pages one transaction keeps freed without a WAL frame. Past this the
+/// oldest are written out, so the list stays 16 KiB of heap at most.
+const FREE_PENDING_MAX: usize = 4096;
 const MAGIC: &[u8; 8] = b"E4PWAL02";
 /// Reader admission bound, in-process and cross-process alike.
 pub const READER_SLOTS: usize = 8;
@@ -36,19 +39,64 @@ pub const HINT_FILE_BYTES: u64 = 2 * HINT_BYTES as u64;
 const HINT_BYTES: usize = 48;
 const HINT_MAGIC: &[u8; 8] = b"E4PWHNT1";
 mod format;
-use format::{create_features, disk_header, metadata_write_order, Header, COMPACT_CELLS};
+use format::{create_features, disk_header, metadata_write_order, Header, COMPACT_CELLS, WAL_RECORDS};
+mod records;
 // WAL is capped at 16 MiB, so a 32-bit offset leaves room for the expected
 // frame checksum in the same eight bytes previously used by a u64 offset.
 // A valid checksum alone cannot distinguish an older image of the same page.
+//
+// The 32-bit place holds the offset and the length, both in units of eight
+// bytes: a frame and a record are multiples of eight long and start at a
+// multiple of eight. 21 bits of offset reach the 16 MiB cap; 10 bits of
+// length reach 8,184 bytes, above a frame (4,144) and the largest record.
 #[derive(Clone, Copy)]
-struct FrameRef { offset:u32, checksum:u32 }
+struct FrameRef { place:u32, checksum:u32 }
 impl FrameRef {
     fn new(offset:u64,bytes:&[u8])->Self {
-        assert!(offset<WAL_CAP);
-        Self{offset:offset as u32,checksum:u32at(bytes,28)}
+        assert!(offset<WAL_CAP && offset%8==0 && bytes.len()%8==0 && bytes.len()/8<1024);
+        Self{place:(offset/8) as u32|((bytes.len()/8) as u32)<<21,checksum:u32at(bytes,28)}
+    }
+    fn at(self)->u64{(self.place&0x1F_FFFF) as u64*8}
+    fn len(self)->usize{(self.place>>21) as usize*8}
+}
+/// Where the WAL holds one page: its whole image, and in the record form
+/// the change records written after it, oldest first.
+#[derive(Clone)]
+struct Chain { base:FrameRef, more:Option<Arc<[FrameRef]>> }
+impl Chain {
+    fn one(base:FrameRef)->Self{Self{base,more:None}}
+    fn changes(&self)->&[FrameRef]{self.more.as_deref().unwrap_or(&[])}
+    fn with(&self,change:FrameRef)->Self{
+        let mut all=self.changes().to_vec();all.push(change);
+        Self{base:self.base,more:Some(all.into())}
     }
 }
-type Index = BTreeMap<u32, FrameRef>;
+/// Which of the two WAL forms a database has, and what its record checksums
+/// start from. Fixed by the header's feature bits and identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Form { records:bool, seed:u32 }
+impl Form {
+    const FRAMES:Self=Self{records:false,seed:0};
+    fn of(features:u64,identity:&[u8;16])->Self{
+        Self{records:features&WAL_RECORDS!=0,seed:records::seed(identity)}
+    }
+}
+/// The pages the WAL holds, and the form it holds them in.
+#[derive(Clone)]
+struct Index { map:BTreeMap<u32,Chain>, form:Form }
+impl Index {
+    fn new()->Self{Self::of(Form::FRAMES)}
+    fn of(form:Form)->Self{Self{map:BTreeMap::new(),form}}
+}
+impl std::ops::Deref for Index { type Target=BTreeMap<u32,Chain>; fn deref(&self)->&Self::Target{&self.map} }
+impl std::ops::DerefMut for Index { fn deref_mut(&mut self)->&mut Self::Target{&mut self.map} }
+/// Page `p` as the WAL holds it, in either form.
+fn wal_page(wal:&dyn FileIo,form:Form,chain:&Chain,p:u32,dst:&mut[u8])->Result<()>{
+    if form.records { return records::materialize(wal,chain,p,form.seed,dst); }
+    let b=read_indexed_frame(wal,chain.base)?;
+    if u32at(&b,12)!=p {return Err(bad("WAL page identity"));}
+    dst.copy_from_slice(&b[32..32+PAGE]);Ok(())
+}
 mod current_reader;
 pub use current_reader::{CurrentReaderLimits, CurrentSourceReader, SourceFingerprint};
 mod repair;
@@ -74,6 +122,9 @@ mod fault_tests;
 #[path = "../../faults/pagewal_hint_tests.rs"]
 mod hint_tests;
 #[cfg(test)]
+#[path = "../../faults/pagewal_record_tests.rs"]
+mod record_tests;
+#[cfg(test)]
 mod create_feature_tests;
 fn read_frame(file: &dyn FileIo, off: u64) -> Result<Vec<u8>> {
     let mut b=vec![0;FRAME];file.read_at(&mut b,off)?;
@@ -98,7 +149,7 @@ fn torn_tail(file:&dyn FileIo,at:u64,len:u64)->bool {
     true
 }
 fn read_indexed_frame(file:&dyn FileIo,reference:FrameRef)->Result<Vec<u8>> {
-    let bytes=read_frame(file,reference.offset as u64)?;
+    let bytes=read_frame(file,reference.at())?;
     if u32at(&bytes,28)!=reference.checksum {
         return Err(bad("WAL frame differs from published version"));
     }
@@ -183,14 +234,19 @@ fn read_hint(io:&dyn FileIo,identity:&[u8;16])->Result<Hint>{
     }
     best.ok_or_else(||unavailable("publication hint damaged or from another database"))
 }
-fn validate_hint(h:&Hint,floor:u64,wal_len:u64)->Result<u64>{
+fn validate_hint(h:&Hint,floor:u64,wal_len:u64,records:bool)->Result<u64>{
     if !(h.checkpoint_tx<=floor && floor<=h.published_tx) {return Err(unavailable("publication hint from another checkpoint history"));}
     let end=h.published_end as u64;
-    if end%FRAME as u64!=0 || end>wal_len {return Err(unavailable("publication hint exceeds the WAL"));}
+    if end%(if records {8} else {FRAME as u64})!=0 || end>wal_len {return Err(unavailable("publication hint exceeds the WAL"));}
     if end==0 && floor!=h.published_tx {return Err(unavailable("publication hint names an unabsorbed transaction without WAL"));}
     Ok(end)
 }
 
+/// What the walk of a record WAL found, for `inspect_bounded` to judge.
+struct RecordWalk {
+    committed:BTreeMap<u32,Chain>, pages:u32, last:u64, header:Option<Header>,
+    first_tx:Option<u64>, floor_proven:bool,
+}
 struct State {
     latest: Index, committed: Arc<Index>, end: u64, last_commit: u64,
     pages: u32, committed_pages: u32, tx: u64, tx_crc: u32, cap: u64, free_head: u32,
@@ -204,6 +260,18 @@ struct State {
     // Runtime policy installed by the layer that persists it (typed collection
     // header). Independent of the persisted total cap; never written to disk here.
     data_limit: u64, wal_limit: u64, tracked_limit: usize,
+    /// Pages the open transaction freed whose free-page frame is not in the
+    /// WAL yet, oldest first. A page freed and handed out again before the
+    /// commit never gets that frame; the commit writes the frames of the
+    /// pages still free (`settle_free`). Empty outside a transaction.
+    free_pending: Vec<u32>,
+    /// Pages `pop_free_page` handed out in the open transaction that have no
+    /// newer frame yet. The stored image of such a page may still be its
+    /// free-list image, so a damaged free list that leads back to it must be
+    /// refused, not handed out twice. The buffer pool writes every page it
+    /// was given before the commit, which removes it from this set; a page
+    /// still here at publication gets the `taken` frame (`seal_taken`).
+    taken: BTreeSet<u32>,
 }
 
 /// Monotonic page-WAL I/O counters. Relaxed atomics / pool Cells: the writer
@@ -347,6 +415,17 @@ struct Pager {
     /// from the `Config` the store was opened with; a read-only handle keeps
     /// the value it was admitted with and never issues a barrier at all.
     sync: SyncMode,
+    /// A commit or a checkpoint failed since the writer opened or last
+    /// rolled back from disk. The files may then hold what the in-memory
+    /// state does not describe -- a commit record that reached the WAL, or
+    /// data pages a checkpoint wrote -- so neither a rollback nor a reader of
+    /// this process takes the committed state from memory: both read the
+    /// files, and a rollback adopts what they durably hold.
+    uncertain: AtomicBool,
+    /// The writer handle that owns this pager is open. Cleared when it is
+    /// dropped: a view may keep the pager alive after that, and a writer in
+    /// another process may then own the files.
+    writer_open: AtomicBool,
 }
 impl Pager {
     /// The one place a page-WAL publication point turns a `SyncMode` into a
@@ -399,7 +478,8 @@ impl Pager {
         Ok(Self::with_state(data,wal,state,sync))
     }
     fn with_state(data:Arc<dyn FileIo>, wal:Arc<dyn FileIo>, state:State, sync:SyncMode) -> Arc<Self> {
-        Arc::new(Self{data,wal,state:Mutex::new(state),readers:Arc::new(AtomicUsize::new(0)),hint:Mutex::new(None),io:IoAcc::new(),sync})
+        Arc::new(Self{data,wal,state:Mutex::new(state),readers:Arc::new(AtomicUsize::new(0)),hint:Mutex::new(None),io:IoAcc::new(),sync,
+            uncertain:AtomicBool::new(false),writer_open:AtomicBool::new(false)})
     }
     // Only the fully validated writer opener may normalize an uncommitted
     // tail. Under the gate (`held` when the opener took it before claiming
@@ -457,16 +537,25 @@ impl Pager {
         if disk.is_none() && len != 0 { return Err(bad("WAL ownership/history lacks checkpoint metadata")); }
         let data_len=data.len()?;
         let data_pages=u32::try_from(data_len/PAGE as u64).map_err(|_|Error::TooLarge)?;
-        let mut committed=Index::new();let mut pending=Index::new();let mut pages=data_pages;
+        let mut pages=data_pages;
         let floor = disk.map_or(0, |h| h.tx);
         let identity = disk.map_or([0;16], |h| h.identity);
         let features = disk.map_or_else(create_features, |h| h.features);
+        let form=Form::of(features,&identity);
+        let mut committed=Index::of(form);let mut pending:BTreeMap<u32,Chain>=BTreeMap::new();
         let mut at=0;let mut last=0;let mut tx=floor.checked_add(1).ok_or(Error::TooLarge)?;let mut crc=0;
         let mut first_tx = None;
         let mut committed_header = None;
         let mut pending_header = None;
         let mut floor_proven = false;
-        while at+FRAME as u64<=len {
+        if form.records {
+            // The record form has its own walk; what it finds is judged by
+            // the same rules below as what the frame walk finds.
+            let w=Self::walk_records(wal,len,bound.is_none(),form,floor,disk,&identity,features,data_pages)?;
+            committed.map=w.committed;pages=w.pages;last=w.last;committed_header=w.header;
+            first_tx=w.first_tx;floor_proven=w.floor_proven;
+        }
+        while !form.records && at+FRAME as u64<=len {
             let b=match read_frame(wal,at) {
                 Ok(b)=>b,
                 Err(e)=>{
@@ -494,7 +583,7 @@ impl Pager {
                         }
                         pending_header = Some(h);
                     }
-                    pending.insert(p,FrameRef::new(at,&b));crc=crc32c::crc32c_append(crc,&b);},
+                    pending.insert(p,Chain::one(FrameRef::new(at,&b)));crc=crc32c::crc32c_append(crc,&b);},
                 2 => {if u32at(&b,32)!=crc {return Err(bad("WAL transaction checksum"));}
                     pages=u32at(&b,24);if pending.keys().any(|p|*p>=pages){return Err(bad("page beyond committed extent"));}
                     let h = pending_header.take().ok_or_else(||bad("commit lacks transaction metadata"))?;
@@ -534,12 +623,110 @@ impl Pager {
         Ok(State{latest:committed.clone(),committed:Arc::new(committed),
             end:last,last_commit:last,pages,committed_pages:pages,tx:next,tx_crc:0,cap,
             free_head:h.map_or(0, |h|h.free),identity,features,floor,hint_current:false,hint_published:false,
-            data_limit:u64::MAX,wal_limit:u64::MAX,tracked_limit:usize::MAX})
+            data_limit:u64::MAX,wal_limit:u64::MAX,tracked_limit:usize::MAX,
+            free_pending:Vec::new(),taken:BTreeSet::new()})
     }
-    fn append(&self,s:&mut State,b:&[u8]) -> Result<()> {
-        let end=s.end.checked_add(b.len() as u64).ok_or(Error::TooLarge)?;
+    /// The walk of a WAL of change records (`records.rs`): the same checks
+    /// the frame walk makes, record by record. `tail` is false for a reader
+    /// bound to a published prefix, where every byte is committed and nothing
+    /// may be discarded.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_records(wal:&dyn FileIo,len:u64,tail:bool,form:Form,floor:u64,disk:Option<Header>,
+        identity:&[u8;16],features:u64,data_pages:u32)->Result<RecordWalk>{
+        let mut w=records::Window::new(wal,len);
+        let mut out=RecordWalk{committed:BTreeMap::new(),pages:data_pages,last:0,header:None,first_tx:None,floor_proven:false};
+        let mut pending:BTreeMap<u32,Chain>=BTreeMap::new();
+        let mut pending_header=None;
+        // Page 0 as the records read so far leave it. Every transaction
+        // changes it, and its header is judged at every commit.
+        let mut meta:Option<Box<[u8;PAGE]>>=None;
+        let (mut at,mut tx,mut crc)=(0u64,floor.checked_add(1).ok_or(Error::TooLarge)?,0u32);
+        while at<len {
+            let rec=match records::next(&mut w,at,form.seed)? {
+                records::Next::Record(r)=>r,
+                records::Next::Incomplete=>{
+                    if tail {break;}
+                    return Err(bad("page WAL record cut short inside the published prefix"));
+                }
+                // A record that does not verify refuses, with the one
+                // exception `torn_tail` describes: what a power loss leaves
+                // behind an unfinished save.
+                records::Next::Bad=>{
+                    if tail && records::torn_tail(&mut w,at,form.seed)? {break;}
+                    return Err(bad("page WAL record checksum/magic"));
+                }
+            };
+            if at==0 {
+                tx=records::tx(&rec);
+                if tx==0 || tx>floor.checked_add(1).ok_or(Error::TooLarge)? {
+                    return Err(bad("WAL starts beyond checkpoint history"));
+                }
+                out.first_tx=Some(tx);
+            }
+            if records::tx(&rec)!=tx {return Err(bad("WAL transaction sequence"));}
+            let reference=FrameRef::new(at,&rec);
+            let body=records::body(&rec);
+            match records::kind(&rec) {
+                kind @ (records::WHOLE|records::CHANGE) => {
+                    let p=records::page(&rec);
+                    if p==1 {return Err(bad("WAL image targets checkpoint-only metadata copy"));}
+                    let chain=if kind==records::WHOLE {
+                        let mut image=Box::new([0u8;PAGE]);
+                        records::expand_whole(body,&mut image[..])?;PageRef::open(&image[..],p)?;
+                        if p==0 {meta=Some(image);}
+                        Chain::one(reference)
+                    } else {
+                        records::check_change(body)?;
+                        // Rule 1: a change always follows a whole page of the
+                        // same page in this WAL.
+                        let old=pending.get(&p).or_else(||out.committed.get(&p))
+                            .ok_or_else(||bad("WAL change record without a whole page"))?;
+                        if old.changes().len()>=records::CHAIN_MAX {return Err(bad("WAL change records exceed the chain bound"));}
+                        if p==0 {
+                            let m=meta.as_mut().ok_or_else(||bad("WAL change record without a whole page"))?;
+                            records::apply_change(body,&mut m[..])?;PageRef::open(&m[..],0)?;
+                        }
+                        old.with(reference)
+                    };
+                    if p==0 {
+                        let h=Header::decode(&meta.as_ref().unwrap()[..],0)?;
+                        if h.identity!=*identity || h.features!=features || h.tx!=tx {
+                            return Err(bad("WAL metadata identity/history mismatch"));
+                        }
+                        pending_header=Some(h);
+                    }
+                    pending.insert(p,chain);crc=crc32c::crc32c_append(crc,&rec);
+                }
+                records::COMMIT => {
+                    if body.len()!=8 {return Err(bad("WAL commit record shape"));}
+                    if u32at(body,4)!=crc {return Err(bad("WAL transaction checksum"));}
+                    let pages=u32at(body,0);
+                    if pending.keys().any(|p|*p>=pages){return Err(bad("page beyond committed extent"));}
+                    let h=pending_header.take().ok_or_else(||bad("commit lacks transaction metadata"))?;
+                    h.validate_extent(pages)?;
+                    if tx==floor {
+                        if Some(h)!=disk {return Err(bad("WAL conflicts with checkpoint history"));}
+                        out.floor_proven=true;
+                    }
+                    out.header=Some(h);out.pages=pages;out.committed.append(&mut pending);
+                    out.last=at+rec.len() as u64;tx=tx.checked_add(1).ok_or(Error::TooLarge)?;crc=0;
+                }
+                _ => return Err(bad("unknown WAL record kind")),
+            }
+            at+=rec.len() as u64;
+        }
+        Ok(out)
+    }
+    /// Where the WAL would end after `bytes` more, or the refusal: the
+    /// managed-byte allowance and the `wal_bytes` policy.
+    fn room(s:&State,bytes:u64) -> Result<u64> {
+        let end=s.end.checked_add(bytes).ok_or(Error::TooLarge)?;
         if end>WAL_CAP || end+s.pages as u64*PAGE as u64>s.cap {return Err(Error::ResourceLimit("page-WAL managed-byte allowance"));}
         if end>s.wal_limit {return Err(Error::ResourceLimit("page-WAL wal_bytes allowance"));}
+        Ok(end)
+    }
+    fn append(&self,s:&mut State,b:&[u8]) -> Result<()> {
+        let end=Self::room(s,b.len() as u64)?;
         self.wal.write_at(b,s.end)?;s.end=end;IoAcc::add(&self.io.wal_bytes_written,b.len() as u64);Ok(())
     }
     // Refuse extent growth before the page is framed. `pages` may still rise
@@ -558,6 +745,78 @@ impl Pager {
         }
         Ok(())
     }
+    /// Append one page frame of the open transaction and index it.
+    fn page_frame(&self,s:&mut State,p:u32,b:&[u8;PAGE])->Result<()>{
+        let form=s.latest.form;
+        if !form.records {
+            let f=frame(1,p,s.tx,0,b,&s.identity);let at=s.end;
+            self.append(s,&f)?;IoAcc::add(&self.io.wal_frames_appended,1);
+            s.tx_crc=crc32c::crc32c_append(s.tx_crc,&f);s.latest.insert(p,Chain::one(FrameRef::new(at,&f)));s.taken.remove(&p);
+            return Ok(());
+        }
+        // Record form. A page the WAL already holds is written as the bytes
+        // that differ from what its records give, unless its chain is full
+        // or the difference is most of the page; then, and for a page the
+        // WAL does not hold, the whole page is written (rules 1 and 2 of
+        // `records.rs`).
+        let old=s.latest.get(&p).cloned();
+        let mut change=None;
+        if let Some(chain)=old.as_ref().filter(|c|c.changes().len()<records::CHAIN_MAX) {
+            let mut was=[0u8;PAGE];
+            records::materialize(&*self.wal,chain,p,form.seed,&mut was)?;
+            let body=records::change_body(&was,b);
+            // Written again with the bytes it already has: nothing to log.
+            if body.is_empty() {s.taken.remove(&p);return Ok(());}
+            change=Some(body);
+        }
+        let whole=records::whole_body(b);
+        let (kind,body)=match change {
+            Some(c) if c.len()*4<whole.len()*3 => (records::CHANGE,c),
+            _ => (records::WHOLE,whole),
+        };
+        let rec=records::encode(kind,p,s.tx,&body,form.seed);let at=s.end;
+        self.append(s,&rec)?;IoAcc::add(&self.io.wal_frames_appended,1);
+        s.tx_crc=crc32c::crc32c_append(s.tx_crc,&rec);
+        let reference=FrameRef::new(at,&rec);
+        let chain=match (kind,old) {
+            (records::CHANGE,Some(old))=>old.with(reference),
+            _=>Chain::one(reference),
+        };
+        s.latest.insert(p,chain);s.taken.remove(&p);Ok(())
+    }
+    /// Page `p` joins the stored free list: its frame names the old head.
+    fn link_free(&self,s:&mut State,p:u32)->Result<()>{
+        Pager::track(s,p)?;
+        let mut b=[0;PAGE];let mut page=PageMut::init(&mut b,PageKind::Free,0,p);
+        page.insert_slot(0,&s.free_head.to_le_bytes())?;page.finalise(0);kernel::page::seal(&mut b,1);
+        self.page_frame(s,p,&b)?;s.free_head=p;Ok(())
+    }
+    /// Write the free-page frames of the pages the open transaction freed
+    /// and did not take again, in the order they were freed. Runs before the
+    /// commit composes the header, which carries the free-list head. On an
+    /// error the pages not yet written stay pending and the caller's
+    /// transaction fails as a whole.
+    fn settle_free(&self,s:&mut State)->Result<()>{
+        let pending=std::mem::take(&mut s.free_pending);
+        for (i,&p) in pending.iter().enumerate() {
+            if let Err(e)=self.link_free(s,p) { s.free_pending=pending[i..].to_vec(); return Err(e); }
+        }
+        Ok(())
+    }
+    /// A page that was handed out and has no frame since must not be
+    /// published with its old image: that image may be a free-list link, or
+    /// may not exist at all. The pool writes every page it was given, so
+    /// this set is empty at a commit; if a hand-out was abandoned, the page
+    /// gets the frame that marks it taken, as every hand-out once did.
+    fn seal_taken(&self,s:&mut State)->Result<()>{
+        while let Some(&p)=s.taken.iter().next() {
+            Pager::track(s,p)?;
+            let mut b=[0;PAGE];let mut page=PageMut::init(&mut b,PageKind::Free,0,p);
+            page.insert_slot(0,b"taken")?;page.finalise(0);kernel::page::seal(&mut b,1);
+            self.page_frame(s,p,&b)?;
+        }
+        Ok(())
+    }
     // Publication order: commit frame, barrier, hint, then the in-memory
     // swap. A reader in any process can only be pointed at a prefix whose
     // barrier returned. If copy 0 of the hint failed, nothing is published:
@@ -567,9 +826,22 @@ impl Pager {
     // (the writer is poisoned until rollback/reopen rewrites both copies):
     // an uncertain outcome that is coherent, never old-here-new-there.
     fn publish(&self) -> Result<()> {
-        let mut s=self.state.lock().unwrap();let mut body=[0;PAGE];body[..4].copy_from_slice(&s.tx_crc.to_le_bytes());
+        let r=self.publish_unmarked();
+        if r.is_err(){self.uncertain.store(true,Ordering::SeqCst);}
+        r
+    }
+    fn publish_unmarked(&self) -> Result<()> {
+        let mut s=self.state.lock().unwrap();
+        if !s.free_pending.is_empty() {return Err(bad("publication with free pages not written"));}
+        self.seal_taken(&mut s)?;
         let next = s.tx.checked_add(1).ok_or(Error::TooLarge)?;
-        let b=frame(2,u32::MAX,s.tx,s.pages,&body,&s.identity);self.append(&mut s,&b)?;IoAcc::add(&self.io.commit_frames,1);
+        let b=if s.latest.form.records {
+            records::encode(records::COMMIT,u32::MAX,s.tx,&records::commit_body(s.pages,s.tx_crc),s.latest.form.seed)
+        } else {
+            let mut body=[0;PAGE];body[..4].copy_from_slice(&s.tx_crc.to_le_bytes());
+            frame(2,u32::MAX,s.tx,s.pages,&body,&s.identity)
+        };
+        self.append(&mut s,&b)?;IoAcc::add(&self.io.commit_frames,1);
         // Every frame since the last publication belongs to THIS transaction,
         // and the allowance is checked against their sum, so this is the
         // number a caller sizing its own transactions has to stay under.
@@ -592,22 +864,22 @@ impl Pager {
         if s.end!=s.last_commit {return Err(bad("checkpoint with unpublished pages"));}
         if !s.hint_current {return Err(bad("checkpoint requires a current publication hint; rollback or reopen"));}
         if s.end==0{return Ok(true);}
-        for (&p,&off) in &s.latest {
+        let form=s.latest.form;
+        for (&p,chain) in s.latest.iter() {
             if p == 0 { continue; }
-            let b=read_indexed_frame(&*self.wal,off)?;
-            if u32at(&b,12)!=p {return Err(bad("WAL lookup identity"));}
-            PageRef::open(&b[32..32+PAGE],p)?;self.data.write_at(&b[32..32+PAGE],p as u64*PAGE as u64)?;
+            let mut b=[0u8;PAGE];wal_page(&*self.wal,form,chain,p,&mut b)?;
+            PageRef::open(&b,p)?;self.data.write_at(&b,p as u64*PAGE as u64)?;
             IoAcc::add(&self.io.data_pages_written_at_checkpoint,1);IoAcc::add(&self.io.data_bytes_written,PAGE as u64);
             if fault==1 {std::process::exit(86);}
         }
         self.data.set_len(s.pages as u64*PAGE as u64)?;self.barrier_at(&*self.data,Some(&self.io.data_fsyncs_checkpoint))?;
         if fault==2 {std::process::exit(86);}
         // Independent read-back precedes dropping the WAL. Cost is measured.
-        for (&p,&off) in &s.latest {
+        for (&p,chain) in s.latest.iter() {
             if p == 0 { continue; }
             let mut data=[0;PAGE];self.data.read_at(&mut data,p as u64*PAGE as u64)?;
-            let b=read_indexed_frame(&*self.wal,off)?;
-            if data!=b[32..32+PAGE] {return Err(bad("checkpoint read-back mismatch"));}
+            let mut b=[0u8;PAGE];wal_page(&*self.wal,form,chain,p,&mut b)?;
+            if data!=b {return Err(bad("checkpoint read-back mismatch"));}
             PageRef::open(&data,p)?;
         }
         // Advance the checkpoint floor only after its data is durable and
@@ -622,9 +894,9 @@ impl Pager {
         // the identity + transaction-floor binding on open, and every open
         // re-truncates. A checkpoint therefore performs two syncs: data after
         // copy-in, and metadata copy 0.
-        let at = *s.latest.get(&0).ok_or_else(||bad("checkpoint lacks metadata"))?;
-        let b = read_indexed_frame(&*self.wal,at)?;
-        let header = Header::decode(&b[32..32+PAGE],0)?;
+        let mut b=[0u8;PAGE];
+        wal_page(&*self.wal,form,s.latest.get(&0).ok_or_else(||bad("checkpoint lacks metadata"))?,0,&mut b)?;
+        let header = Header::decode(&b,0)?;
         let order = metadata_write_order(&*self.data)?;
         for (step,no) in order.into_iter().enumerate() {
             let page = header.page(no)?;
@@ -654,7 +926,7 @@ impl Pager {
             if !b.is_empty() {self.wal.write_at(&b,0)?;}
             std::process::exit(86);
         }
-        s.latest.clear();s.committed=Arc::new(Index::new());s.end=0;s.last_commit=0;s.tx_crc=0;s.floor=header.tx;
+        s.latest.clear();s.committed=Arc::new(Index::of(form));s.end=0;s.last_commit=0;s.tx_crc=0;s.floor=header.tx;
         // Absorbed: the data file alone is transaction `floor`; the hint says so.
         let tx=s.tx-1;self.write_hint(&mut s,tx,0)?;
         IoAcc::add(&self.io.checkpoint_count,1);
@@ -668,9 +940,8 @@ impl Pager {
     }
 }
 fn read_page(data:&dyn FileIo,wal:&dyn FileIo,index:&Index,p:u32,dst:&mut[u8]) -> Result<()> {
-    if let Some(off)=index.get(&p) {
-        let b=read_indexed_frame(wal,*off)?;if u32at(&b,12)!=p{return Err(bad("WAL page identity"));}
-        dst.copy_from_slice(&b[32..32+PAGE]);
+    if let Some(chain)=index.get(&p) {
+        wal_page(wal,index.form,chain,p,dst)?;
     } else if p == 0 {
         let h=disk_header(data)?.ok_or_else(||bad("both checkpoint metadata copies damaged"))?;
         dst.copy_from_slice(&h.page(0)?);
@@ -680,29 +951,45 @@ fn read_page(data:&dyn FileIo,wal:&dyn FileIo,index:&Index,p:u32,dst:&mut[u8]) -
 impl FileIo for Pager {
     fn manages_free_pages(&self)->bool{true}
     fn pop_free_page(&self)->Result<Option<u32>>{
-        let mut s=self.state.lock().unwrap();let p=s.free_head;if p==0{return Ok(None);}
+        let mut s=self.state.lock().unwrap();
+        // A page this transaction freed is handed out first. Its free-page
+        // frame was never written, so freeing and reusing a page inside one
+        // transaction costs no frame beyond the page's new content.
+        if let Some(p)=s.free_pending.pop() { s.taken.insert(p); return Ok(Some(p)); }
+        let p=s.free_head;if p==0{return Ok(None);}
         if p<2 || p>=s.pages{return Err(bad("free head extent"));}
+        // Handed out already and not written since: its stored image is
+        // still a free-list link, and only a damaged list leads back to it.
+        if s.taken.contains(&p){return Err(bad("free next extent/cycle"));}
         Pager::track(&s,p)?;
         let mut b=[0;PAGE];read_page(&*self.data,&*self.wal,&s.latest,p,&mut b)?;
         let page=PageRef::open(&b,p)?;
         if page.kind()!=PageKind::Free || page.nentries()!=1 || page.slot(0).len()!=4{return Err(bad("free page state"));}
         let next=u32at(page.slot(0),0);
         if next==p || (next!=0&&(next<2||next>=s.pages)){return Err(bad("free next extent/cycle"));}
-        // Mark taken through WAL before returning it. A corrupt cycle cannot
-        // reallocate this page even while its replacement is still cached.
-        let mut page=PageMut::init(&mut b,PageKind::Free,0,p);page.insert_slot(0,b"taken")?;page.finalise(0);kernel::page::seal(&mut b,1);
-        let f=frame(1,p,s.tx,0,&b,&s.identity);let at=s.end;self.append(&mut s,&f)?;IoAcc::add(&self.io.wal_frames_appended,1);
-        s.tx_crc=crc32c::crc32c_append(s.tx_crc,&f);s.latest.insert(p,FrameRef::new(at,&f));s.free_head=next;Ok(Some(p))
+        // The page is marked taken in memory, not by a frame. The pool
+        // writes its new content before the commit, and that frame is what
+        // the committed state shows. A corrupt cycle cannot hand this page
+        // out again while its replacement is still cached: `taken` refuses.
+        s.taken.insert(p);s.free_head=next;Ok(Some(p))
     }
     fn push_free_page(&self,p:u32)->Result<()>{
         let mut s=self.state.lock().unwrap();if p<2{return Err(bad("free page extent"));}
         Pager::track(&s,p)?;
         // A pool-owned fresh page can be retired before ever being flushed.
         Pager::grow(&mut s,p)?;
-        let mut b=[0;PAGE];let mut page=PageMut::init(&mut b,PageKind::Free,0,p);
-        page.insert_slot(0,&s.free_head.to_le_bytes())?;page.finalise(0);kernel::page::seal(&mut b,1);
-        let f=frame(1,p,s.tx,0,&b,&s.identity);let at=s.end;self.append(&mut s,&f)?;IoAcc::add(&self.io.wal_frames_appended,1);
-        s.tx_crc=crc32c::crc32c_append(s.tx_crc,&f);s.latest.insert(p,FrameRef::new(at,&f));s.free_head=p;Ok(())
+        // No frame yet: the transaction may take the page again. The commit
+        // writes the frame if it is still free then.
+        // Freed twice would be handed out twice. With a frame per free, the
+        // second frame linked the page to itself and the next hand-out
+        // refused; without frames the refusal is here.
+        if s.free_pending.contains(&p) {return Err(bad("page freed twice in one transaction"));}
+        if s.free_pending.len()>=FREE_PENDING_MAX { self.settle_free(&mut s)?; }
+        // The frame is owed at the commit unless the page is taken again.
+        // Refuse here, as the frame itself was refused before, so that a
+        // transaction never owes the WAL more than the WAL may hold.
+        Pager::room(&s,(s.free_pending.len() as u64+1)*FRAME as u64)?;
+        s.free_pending.push(p);Ok(())
     }
     fn requires_alignment(&self)->bool{false}
     fn len(&self)->Result<u64>{Ok(self.state.lock().unwrap().pages as u64*PAGE as u64)}
@@ -716,8 +1003,7 @@ impl FileIo for Pager {
         if off%PAGE as u64!=0 || b.len()!=PAGE{return Err(bad("unaligned page write"));}
         let p=u32::try_from(off/PAGE as u64).map_err(|_|Error::TooLarge)?;PageRef::open(b,p)?;
         let mut s=self.state.lock().unwrap();Pager::track(&s,p)?;Pager::grow(&mut s,p)?;
-        let f=frame(1,p,s.tx,0,b.try_into().unwrap(),&s.identity);let at=s.end;
-        self.append(&mut s,&f)?;IoAcc::add(&self.io.wal_frames_appended,1);s.tx_crc=crc32c::crc32c_append(s.tx_crc,&f);s.latest.insert(p,FrameRef::new(at,&f));Ok(())
+        self.page_frame(&mut s,p,b.try_into().unwrap())
     }
     fn sync_data(&self)->Result<()>{Err(bad("use explicit page-WAL publication"))}
     fn sync_full(&self)->Result<()>{Err(bad("use explicit page-WAL publication"))}
@@ -727,6 +1013,13 @@ impl FileIo for Pager {
 // A view pins its index and its pager (files); the slot lives with the handle.
 struct View {data:Arc<dyn FileIo>,wal:Arc<dyn FileIo>,index:Arc<Index>,pages:u32,readers:Arc<AtomicUsize>,_pager:Arc<Pager>}
 impl Drop for View {fn drop(&mut self){self.readers.fetch_sub(1,Ordering::SeqCst);}}
+impl Drop for PageWalStore {
+    fn drop(&mut self){
+        // A writer's pager may outlive it inside a view; readers of this
+        // process must not take state from it once the writer is gone.
+        if let Some(p)=&self.pager{p.writer_open.store(false,Ordering::SeqCst);}
+    }
+}
 impl FileIo for View {
     fn requires_alignment(&self)->bool{false}
     fn len(&self)->Result<u64>{Ok(self.pages as u64*PAGE as u64)}
@@ -741,6 +1034,62 @@ impl FileIo for View {
     fn sync_full(&self)->Result<()>{Err(Error::ReadOnly)}
     fn sync_full_primitive(&self)->&'static str{"read only"}
     fn sync_dir(&self)->Result<()>{Err(Error::ReadOnly)}
+}
+/// The writers open in this process, by canonical directory. A reader opened
+/// by path beside one of them takes the committed page list from the
+/// writer's pager instead of reading the WAL from its start, which costs time
+/// in proportion to the WAL. Readers in other processes read the WAL.
+static LIVE_WRITERS:Mutex<Vec<(PathBuf,std::sync::Weak<Pager>)>>=Mutex::new(Vec::new());
+fn register_writer(dir:&Path,pager:&Arc<Pager>){
+    let Ok(dir)=std::fs::canonicalize(dir) else {return};
+    pager.writer_open.store(true,Ordering::SeqCst);
+    let mut all=LIVE_WRITERS.lock().unwrap_or_else(|e|e.into_inner());
+    all.retain(|(known,p)|*known!=dir && p.upgrade().is_some_and(|p|p.writer_open.load(Ordering::SeqCst)));
+    all.push((dir,Arc::downgrade(pager)));
+}
+thread_local!{
+    /// Set by a test that checks what readers of another process see: the
+    /// published-state hint, and file counters of their own.
+    static READ_THE_WAL:Cell<bool>=const{Cell::new(false)};
+    /// Readers this thread admitted from a writer's state. For tests.
+    #[cfg(test)]
+    pub(crate) static FROM_WRITER:Cell<usize>=const{Cell::new(0)};
+}
+/// While it lives, readers this thread opens by path read the WAL as a
+/// reader of another process does, even beside a writer of this process.
+#[cfg(test)]
+pub(crate) struct ReadTheWal(bool);
+#[cfg(test)]
+impl ReadTheWal {
+    pub(crate) fn pin()->Self{Self(READ_THE_WAL.with(|c|c.replace(true)))}
+}
+#[cfg(test)]
+impl Drop for ReadTheWal { fn drop(&mut self){READ_THE_WAL.with(|c|c.set(self.0));} }
+fn live_writer(dir:&Path)->Option<Arc<Pager>>{
+    if READ_THE_WAL.with(|c|c.get()){return None;}
+    let dir=std::fs::canonicalize(dir).ok()?;
+    let all=LIVE_WRITERS.lock().unwrap_or_else(|e|e.into_inner());
+    let pager=all.iter().find(|(known,_)|*known==dir)?.1.upgrade()?;
+    (pager.writer_open.load(Ordering::SeqCst) && !pager.uncertain.load(Ordering::SeqCst)).then_some(pager)
+}
+// 5.1c: the live writer is in this process. Under the gate, as in
+// `admit_live`: a slot, then the writer's committed state, which is the
+// published one (the writer swaps it only once the hint is published, under
+// the same lock). A checkpoint holds the gate exclusive, so it cannot move
+// the state while it is read.
+fn admit_from_writer(dir:&Path,pager:&Arc<Pager>,cache:usize,check:impl FnOnce(&PageWalStore)->Result<Option<usize>>)->Result<PageWalStore>{
+    let gate=gate_shared(dir)?;
+    let slot=take_slot(dir)?;
+    if !pager.writer_open.load(Ordering::SeqCst) || pager.uncertain.load(Ordering::SeqCst) {
+        drop(slot);drop(gate);return admit_live(dir,cache,check);
+    }
+    let store=snapshot_store(pager,None,dir,cache,Some(slot))?;
+    drop(gate);
+    #[cfg(test)]
+    FROM_WRITER.with(|c|c.set(c.get()+1));
+    let bound=check(&store)?;
+    enforce_reader_bound(store.slot.as_ref().unwrap(),bound)?;
+    Ok(store)
 }
 fn snapshot_store(pager:&Arc<Pager>,lock:Option<Arc<io::Locked>>,dir:&Path,cache:usize,slot:Option<ReaderSlot>)->Result<PageWalStore>{
     let s=pager.state.lock().unwrap();
@@ -802,7 +1151,7 @@ fn admit_live(dir:&Path,cache:usize,check:impl FnOnce(&PageWalStore)->Result<Opt
     let hint_io=io::open_file_readonly(&dir.join(GATE))?;
     let disk=disk_header(&*data)?.ok_or_else(||unavailable("checkpoint metadata unreadable during admission"))?;
     let hint=read_hint(&*hint_io,&disk.identity)?;
-    let end=validate_hint(&hint,disk.tx,wal.len()?)?;
+    let end=validate_hint(&hint,disk.tx,wal.len()?,disk.features&WAL_RECORDS!=0)?;
     let state=Pager::inspect_bounded(&*data,&*wal,Some(end))?;
     if state.last_commit!=end || state.tx-1!=hint.published_tx {
         return Err(unavailable("publication hint does not name a commit at its bound"));
@@ -842,8 +1191,31 @@ pub fn create_compact_cells()->bool{ create_features() & COMPACT_CELLS != 0 }
 /// previous setting. Existing databases are unaffected: opening one never
 /// changes its declared features.
 pub fn set_create_compact_cells(on:bool)->Result<bool>{
-    Ok(format::set_create_features(if on {COMPACT_CELLS} else {0})? & COMPACT_CELLS != 0)
+    let now=format::process_create_features();
+    Ok(format::set_create_features(if on {now|COMPACT_CELLS} else {now&!COMPACT_CELLS})? & COMPACT_CELLS != 0)
 }
+/// Whether a database CREATED from now on keeps change records in its WAL
+/// (`WAL_RECORDS`) instead of whole page frames.
+pub fn create_wal_records()->bool{ create_features() & WAL_RECORDS != 0 }
+/// Does the database in `dir` keep change records in its WAL? Read from its
+/// checkpoint metadata, without opening the store. Diagnostic only.
+pub fn has_wal_records(dir:&Path)->Result<bool>{
+    let data=io::open_file_readonly(&dir.join("data"))?;
+    let disk=disk_header(&*data)?.ok_or_else(||bad("both checkpoint metadata copies damaged"))?;
+    Ok(disk.features&WAL_RECORDS!=0)
+}
+/// Choose the WAL form for databases created from now on, returning the
+/// previous setting. Existing databases keep the form they were created
+/// with: opening or writing one never changes it.
+pub fn set_create_wal_records(on:bool)->Result<bool>{
+    let now=format::process_create_features();
+    Ok(format::set_create_features(if on {now|WAL_RECORDS} else {now&!WAL_RECORDS})? & WAL_RECORDS != 0)
+}
+/// The WAL form of the databases THIS THREAD creates, over the process
+/// setting: `Some(false)` whole-page frames, `Some(true)` change records,
+/// `None` the process setting. Returns the pin it replaces. For tests
+/// (`internal::WalFrames`).
+pub(crate) fn pin_wal_records(pin:Option<bool>)->Option<bool>{ format::pin_wal_records(pin) }
 
 /// Append hints for trees other than the primary one, one slot per tree the
 /// handle has touched recently. A hint is pure speed -- `fast_path_leaf`
@@ -975,6 +1347,7 @@ impl PageWalStore {
         } else {s.load_header()?;}
         check(&s)?;
         s.pager.as_ref().unwrap().finish_open(dir,held)?;
+        register_writer(dir,s.pager.as_ref().unwrap());
         Ok(s)
     }
     /// Read-only handle on the newest PUBLISHED transaction, by path, beside
@@ -989,7 +1362,13 @@ impl PageWalStore {
         for name in ["data","wal","writer.lock"] { std::fs::metadata(dir.join(name))?; }
         let owner=open_existing(dir,"writer.lock")?;
         if io::try_lock_shared(&owner)? { admit_quiescent(dir,io::Locked::held(owner),cache,check) }
-        else { drop(owner);admit_live(dir,cache,check) }
+        else {
+            drop(owner);
+            match live_writer(dir) {
+                Some(pager)=>admit_from_writer(dir,&pager,cache,check),
+                None=>admit_live(dir,cache,check),
+            }
+        }
     }
     pub fn dir(&self)->&Path{&self.dir}
     pub fn is_snapshot(&self)->bool{self.pager.is_none()}
@@ -1039,7 +1418,13 @@ impl PageWalStore {
     /// reopen would find.
     pub fn rollback(&mut self)->Result<()>{
         let pager=self.pager.clone().ok_or(Error::ReadOnly)?;
-        let mut fresh=Pager::inspect(&*pager.data,&*pager.wal)?;
+        // The committed state this writer already holds, when it can be
+        // trusted; otherwise the WAL is read again from its start, which
+        // costs time in proportion to the WAL.
+        let mut fresh=match self.committed_state(&pager)? {
+            Some(state)=>state,
+            None=>{let state=Pager::inspect(&*pager.data,&*pager.wal)?;pager.uncertain.store(false,Ordering::SeqCst);state}
+        };
         fresh.data_limit=self.limits.0;fresh.wal_limit=self.limits.1;fresh.tracked_limit=self.limits.2;
         {let mut s=pager.state.lock().unwrap();
          if fresh.identity!=s.identity||fresh.features!=s.features{return Err(bad("rollback identity/features changed"));}
@@ -1061,6 +1446,46 @@ impl PageWalStore {
         self.tags.clear();
         self.poisoned=true;self.dirty=false;
         self.load_header()?;self.poisoned=false;Ok(())
+    }
+    /// The state a fresh read of the WAL would give, built from what this
+    /// writer holds: the page list, extent and transaction of its last
+    /// commit. Trusted only when the WAL file ends where this writer last
+    /// wrote and no checkpoint has failed: then every byte after the last
+    /// commit is this writer's discarded transaction, and the data file and
+    /// the committed part of the WAL are as the last commit left them. The
+    /// free-list head and the allowance are read again from the header page
+    /// by the caller, as after a read from disk.
+    fn committed_state(&self,pager:&Pager)->Result<Option<State>>{
+        if pager.uncertain.load(Ordering::SeqCst){return Ok(None);}
+        let s=pager.state.lock().unwrap();
+        if pager.wal.len()?!=s.end{return Ok(None);}
+        Ok(Some(State{
+            latest:(*s.committed).clone(),committed:s.committed.clone(),end:s.last_commit,last_commit:s.last_commit,
+            pages:s.committed_pages,committed_pages:s.committed_pages,tx:s.tx,tx_crc:0,cap:s.cap,free_head:s.free_head,
+            identity:s.identity,features:s.features,floor:s.floor,
+            hint_current:s.hint_current,hint_published:s.hint_published,
+            data_limit:s.data_limit,wal_limit:s.wal_limit,tracked_limit:s.tracked_limit,
+            free_pending:Vec::new(),taken:BTreeSet::new(),
+        }))
+    }
+    /// For a test: the state a rollback would restore from memory, and the
+    /// state a read of the WAL gives, in a form that can be compared.
+    #[cfg(test)]
+    fn rollback_states(&self)->Result<(Option<String>,String)>{
+        let pager=self.pager.clone().ok_or(Error::ReadOnly)?;
+        let show=|s:&State|{
+            let pages:Vec<_>=s.latest.map.iter().map(|(p,c)|{
+                let mut refs=vec![(c.base.place,c.base.checksum)];
+                refs.extend(c.more.iter().flat_map(|m|m.iter()).map(|r|(r.place,r.checksum)));
+                (*p,refs)
+            }).collect();
+            let committed:Vec<_>=s.committed.map.iter().map(|(p,c)|(*p,c.base.place)).collect();
+            format!("latest {pages:?} committed {committed:?} end {} last {} pages {} cpages {} tx {} crc {} floor {} id {:?} f {} form {:?}",
+                s.end,s.last_commit,s.pages,s.committed_pages,s.tx,s.tx_crc,s.floor,s.identity,s.features,s.latest.form)
+        };
+        let memory=self.committed_state(&pager)?.map(|s|show(&s));
+        let disk=show(&Pager::inspect(&*pager.data,&*pager.wal)?);
+        Ok((memory,disk))
     }
     /// Ascending records from `from`, borrowing this handle for the cursor's
     /// life. Snapshot readers scan their published index; a writer scans its
@@ -1229,6 +1654,9 @@ impl PageWalStore {
             return Ok(());
         }
         let result=(||{
+            // Pages this transaction freed and did not use again join the
+            // stored free list now, before the header records its head.
+            {let pager=self.pager.as_ref().unwrap();let mut s=pager.state.lock().unwrap();pager.settle_free(&mut s)?;}
             let header={let s=self.pager.as_ref().unwrap().state.lock().unwrap();
                 Header{root:self.root,free:s.free_head,cap:s.cap,identity:s.identity,tx:s.tx,features:s.features}};
             {let mut w=self.pool.get_mut(0)?;let mut p=PageMut::init(w.bytes_mut(),PageKind::Meta,0,0);
@@ -1247,6 +1675,11 @@ impl PageWalStore {
     // conservative gate is held for the whole fold and WAL reset; admission
     // can wait for a checkpoint, reads after admission never do.
     fn checkpoint_guarded(&self,fault:u8)->Result<bool>{
+        let r=self.checkpoint_unmarked(fault);
+        if r.is_err(){if let Some(p)=&self.pager{p.uncertain.store(true,Ordering::SeqCst);}}
+        r
+    }
+    fn checkpoint_unmarked(&self,fault:u8)->Result<bool>{
         let Some(_guard)=exclude_readers(&self.dir)? else {return Ok(false)};
         self.pager.as_ref().unwrap().checkpoint_with_crash(fault)
     }
@@ -1269,7 +1702,9 @@ impl PageWalStore {
         let gate=gate_shared(&self.dir)?;let slot=take_slot(&self.dir)?;drop(gate);
         snapshot_store(p,self._lock.clone(),&self.dir,self.cache,Some(slot))
     }
-    pub fn wal_bytes(&self)->u64 {self.pager.as_ref().map_or(0,|p|p.state.lock().unwrap().end)}
+    /// Bytes the WAL holds, plus the frames the open transaction owes it at
+    /// its commit: one per page it freed and has not taken again.
+    pub fn wal_bytes(&self)->u64 {self.pager.as_ref().map_or(0,|p|{let s=p.state.lock().unwrap();s.end+(s.free_pending.len()*FRAME) as u64})}
     /// The committed log has reached the size a fold is attempted at (the
     /// same rule the automatic checkpoint uses). `false` for a snapshot.
     pub fn checkpoint_due(&self)->bool {self.pager.as_ref().is_some_and(|p|p.checkpoint_due())}

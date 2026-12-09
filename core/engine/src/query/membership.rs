@@ -1052,8 +1052,8 @@ fn build_text_universe<C: FnMut() -> bool>(
     if !budget.bitmap_viable {
         return Ok(MembershipSet::Overflow);
     }
-    use crate::index::text::{decode_norm, index_prefix, segments, segments_enabled, NORM};
-    let segments_on = segments_enabled(db);
+    use crate::index::text::{decode_norm, index_prefix, packed_norms, segments, NORM};
+    let segments_on = packed_norms(db, info.id).map_err(QueryError::from)?;
     let mut bits = vec![0u8; budget.bitmap_bytes as usize];
 
     // Tier one: the packed blocks.

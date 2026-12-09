@@ -128,6 +128,11 @@ fn barrier_failure_after_the_frame_write_hides_the_transaction_until_rollback() 
 
 #[test]
 fn damaged_stale_or_foreign_hints_refuse_live_readers_until_the_next_publication() {
+    // Readers of another process: they find the published state through the
+    // hint and count their own file I/O.
+    let _wal = ReadTheWal::pin();
+    // Its arithmetic on the WAL file is in whole-page frames.
+    let _frames = crate::internal::WalFrames::pin();
     let t = tempfile::tempdir().unwrap();
     let p = t.path().join("db");
     let mut s = seed(&p);
@@ -181,6 +186,11 @@ fn damaged_stale_or_foreign_hints_refuse_live_readers_until_the_next_publication
 
 #[test]
 fn writer_restart_rewrites_the_hint_and_keeps_pinned_readers_stable() {
+    // Readers of another process: they find the published state through the
+    // hint and count their own file I/O.
+    let _wal = ReadTheWal::pin();
+    // Its arithmetic on the WAL file is in whole-page frames.
+    let _frames = crate::internal::WalFrames::pin();
     let t = tempfile::tempdir().unwrap();
     let p = t.path().join("db");
     let mut s = seed(&p);
@@ -313,6 +323,8 @@ fn reader_bound_is_enforced_on_the_held_slot_in_both_admission_paths() {
 
 #[test]
 fn runtime_limits_refuse_before_framing_and_survive_rollback() {
+    // Its arithmetic on the WAL file is in whole-page frames.
+    let _frames = crate::internal::WalFrames::pin();
     let t = tempfile::tempdir().unwrap();
     let p = t.path().join("db");
     let mut s = seed(&p);

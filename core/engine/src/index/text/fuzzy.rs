@@ -195,6 +195,11 @@ fn walk_token(
         dropped: false,
     };
     let prefix = index_prefix(TERM_STATS, id);
+    let mut dictionary = super::runs::WordWalk::open(db, id)?;
+    // In the runs form the walk yields terms without a frequency: it is
+    // looked up for the terms the walk accepts, and a term whose rows are
+    // all gone (frequency zero) is passed over.
+    let view = dictionary.as_ref().map(|walk| walk.view().clone());
     let n = token.len();
     let mut start = prefix.clone();
     let mut row = vec![0u32; n + 1];
@@ -203,7 +208,13 @@ fn walk_token(
         if cancelled() {
             return Err(crate::collections::Error::Cancelled);
         }
-        let mut iter = db.store()?.range(&start)?;
+        let mut iter = match dictionary.as_mut() {
+            Some(runs) => {
+                runs.seek(&start)?;
+                Walk::Runs(runs)
+            }
+            None => Walk::Tree(db.store()?.range(&start)?),
+        };
         // The inner loop steps; it leaves only to SEEK past a dead subtree
         // (with the key to reopen at) or to end the walk entirely.
         start = loop {
@@ -225,10 +236,16 @@ fn walk_token(
             let term = std::str::from_utf8(&raw[..raw.len() - 1])
                 .map_err(|_| corrupt("text term statistics key is not UTF-8"))?
                 .to_owned();
-            let df = decode_count(value, "text term statistics length")?;
-            if df == 0 {
-                return Err(corrupt("zero persisted document frequency"));
-            }
+            let listed = match &view {
+                Some(_) => None,
+                None => {
+                    let df = decode_count(value, "text term statistics length")?;
+                    if df == 0 {
+                        return Err(corrupt("zero persisted document frequency"));
+                    }
+                    Some(df)
+                }
+            };
             // Row zero: the empty term prefix against the whole token.
             for (j, cell) in row.iter_mut().enumerate() {
                 *cell = j as u32;
@@ -274,7 +291,15 @@ fn walk_token(
             } else {
                 None
             };
-            if let Some((distance, found)) = accepted {
+            let accepted = match (accepted, listed, &view) {
+                (Some(hit), Some(df), _) => Some((hit, df)),
+                (Some(hit), None, Some(view)) => match view.df(db, id, &term)? {
+                    0 => None,
+                    df => Some((hit, df)),
+                },
+                _ => None,
+            };
+            if let Some(((distance, found), df)) = accepted {
                 let found = if complete { term.chars().count() } else { found };
                 let completed = found.saturating_sub(n);
                 best.offer(
@@ -297,7 +322,7 @@ fn walk_token(
                         None => break 'scan,
                     }
                 }
-                None => iter.step(),
+                None => iter.step()?,
             }
         };
     }
@@ -367,6 +392,29 @@ pub(crate) fn expand_prefix(
 }
 
 fn expand_tokens(
+    db: &Database,
+    id: IndexId,
+    flagged: Vec<(String, bool)>,
+    typos: bool,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<Expansion> {
+    // Runs form: the reader's view keeps the last walk. The view is dropped
+    // whenever this handle writes or rolls back, so a kept walk is always of
+    // the rows this handle reads.
+    let Some(view) = super::runs::view(db, id)? else {
+        return walk_tokens(db, id, flagged, typos, cancelled);
+    };
+    if let Some((tokens, allowed, kept)) = view.expansion.lock().unwrap().as_ref() {
+        if *allowed == typos && *tokens == flagged {
+            return Ok(kept.clone());
+        }
+    }
+    let expansion = walk_tokens(db, id, flagged.clone(), typos, cancelled)?;
+    *view.expansion.lock().unwrap() = Some((flagged, typos, expansion.clone()));
+    Ok(expansion)
+}
+
+fn walk_tokens(
     db: &Database,
     id: IndexId,
     flagged: Vec<(String, bool)>,
@@ -457,4 +505,29 @@ pub struct SearchExpansion {
     pub visit_cap: usize,
     /// The accepted-term ceiling.
     pub term_cap: usize,
+}
+
+/// The dictionary a walk reads: the `0x77` rows of the head tier, or the
+/// same shape presented by an index in the runs form.
+enum Walk<'a, 'b> {
+    Tree(kernel::btree::RangeIter<'a>),
+    Runs(&'b mut super::runs::WordWalk<'a>),
+}
+
+impl Walk<'_, '_> {
+    fn peek_ref(&mut self) -> Result<Option<(&[u8], &[u8])>> {
+        match self {
+            Walk::Tree(iter) => Ok(iter.peek_ref()?),
+            Walk::Runs(runs) => Ok(runs.peek_ref()),
+        }
+    }
+    fn step(&mut self) -> Result<()> {
+        match self {
+            Walk::Tree(iter) => {
+                iter.step();
+                Ok(())
+            }
+            Walk::Runs(runs) => runs.step(),
+        }
+    }
 }
