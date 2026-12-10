@@ -24,6 +24,11 @@ jobs:
   # Kotlin reads it, sync-wrapper-versions.sh stamps npm+dart from it). This job
   # refuses the release if the tag and Cargo.toml disagree, so a shipped version
   # can never diverge from its tag. Registries are immutable — fail before, not after.
+  # macOS jobs run on `macos-26`. GitHub retires hosted macOS images: it
+  # refused `macos-14` from 2 November 2026, which cancelled every macOS job
+  # of the 0.20.1 and 0.21.0 releases and skipped all publishing that waits
+  # on them. The built libraries still run on macOS 11 and later: the
+  # deployment target, not the runner, sets that.
   verify-version:
     name: Verify tag matches Cargo.toml
     runs-on: ubuntu-latest
@@ -161,7 +166,7 @@ jobs:
             lib: libsekejap.so
             tag: manylinux_2_28_aarch64
           - name: macos-arm64
-            runner: macos-14
+            runner: macos-26
             container: ""
             python: python3
             target: aarch64-apple-darwin
@@ -169,7 +174,7 @@ jobs:
             tag: macosx_11_0_arm64
             macos_target: "11.0"
           - name: macos-x64
-            runner: macos-14
+            runner: macos-26
             container: ""
             python: python3
             target: x86_64-apple-darwin
@@ -305,7 +310,7 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, lib: target/release/libsekejap.so }
-          - { os: macos-14,      lib: target/release/libsekejap.dylib }
+          - { os: macos-26,      lib: target/release/libsekejap.dylib }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -367,8 +372,8 @@ jobs:
         include:
           - { name: linux-x64,   runner: ubuntu-latest,    target: x86_64-unknown-linux-gnu,  ext: so,    prefix: lib }
           - { name: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: so,    prefix: lib }
-          - { name: macos-arm64, runner: macos-14,         target: aarch64-apple-darwin,      ext: dylib, prefix: lib }
-          - { name: macos-x64,   runner: macos-14,         target: x86_64-apple-darwin,       ext: dylib, prefix: lib }
+          - { name: macos-arm64, runner: macos-26,         target: aarch64-apple-darwin,      ext: dylib, prefix: lib }
+          - { name: macos-x64,   runner: macos-26,         target: x86_64-apple-darwin,       ext: dylib, prefix: lib }
           - { name: windows-x64, runner: windows-latest,   target: x86_64-pc-windows-msvc,    ext: dll,   prefix: "" }
     steps:
       - uses: actions/checkout@v4
@@ -397,7 +402,7 @@ jobs:
   release-native-libs:
     # UN-gated with build-native-libs: the tarball is lib + dist/ffi header.
     name: Attach native libs to Release
-    needs: build-native-libs
+    needs: [verify-version, build-native-libs]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -409,6 +414,9 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          # Named, not taken from the ref: a manual run (no tag) attaches to
+          # the release of the version in Cargo.toml.
+          tag_name: v${{ needs.verify-version.outputs.version }}
           files: dist/*.tar.gz
           fail_on_unmatched_files: true
 
@@ -420,8 +428,8 @@ jobs:
     # there run against a coordinator-built libsekejap and take no part in
     # this job, which builds libsekejap itself for the xcframework.
     name: Swift xcframework
-    needs: release-native-libs   # let that job create the Release first (avoid a create race)
-    runs-on: macos-14
+    needs: [verify-version, release-native-libs]   # let that job create the Release first (avoid a create race)
+    runs-on: macos-26
     permissions:
       contents: write
     steps:
@@ -453,6 +461,7 @@ jobs:
           swift package compute-checksum build/libsekejap.xcframework.zip | tee build/xcframework.checksum.txt
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ needs.verify-version.outputs.version }}
           files: |
             build/libsekejap.xcframework.zip
             build/xcframework.checksum.txt
@@ -474,7 +483,7 @@ jobs:
       matrix:
         include:
           - { runner: ubuntu-latest,  name: linux-x64,   artifact: native-linux-x64,   lib: libsekejap-linux-x64/lib }
-          - { runner: macos-14,       name: macos-arm64, artifact: native-macos-arm64, lib: libsekejap-macos-arm64/lib }
+          - { runner: macos-26,       name: macos-arm64, artifact: native-macos-arm64, lib: libsekejap-macos-arm64/lib }
           - { runner: windows-latest, name: windows-x64, artifact: native-windows-x64, lib: libsekejap-windows-x64/lib }
     steps:
       - uses: actions/checkout@v4
