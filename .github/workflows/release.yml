@@ -20,8 +20,9 @@ env:
 
 jobs:
   # ── Single source of truth: the pushed tag must equal Cargo.toml's version ──
-  # [workspace.package].version drives every wrapper (Rust/Python inherit it,
-  # Kotlin reads it, sync-wrapper-versions.sh stamps npm+dart from it). This job
+  # [workspace.package].version drives every wrapper (Rust inherits it,
+  # Kotlin reads it, tools/sync_wrapper_versions.py stamps the other wrappers from
+  # it and --check below refuses a release whose wrappers disagree). This job
   # refuses the release if the tag and Cargo.toml disagree, so a shipped version
   # can never diverge from its tag. Registries are immutable — fail before, not after.
   # macOS jobs run on `macos-26`. GitHub retires hosted macOS images: it
@@ -53,6 +54,11 @@ jobs:
             echo "Manual run (not a tag) — skipping the tag/Cargo equality check."
           fi
           echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
+      # Every registry reads the version from its own wrapper file. A stale
+      # one published nothing new from 0.19.4 to 0.21.0: PyPI skipped the
+      # existing version and reported success.
+      - name: Every wrapper carries the Cargo.toml version
+        run: python3 tools/sync_wrapper_versions.py --check
 
   publish-rust-library:
     name: Publish Rust Library

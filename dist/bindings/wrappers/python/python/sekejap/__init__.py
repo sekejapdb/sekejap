@@ -85,7 +85,7 @@ __all__ = [
     "DataFrameAccessor",
 ]
 
-__version__ = "0.19.4"
+__version__ = "0.21.0"
 
 
 def _dataframe_accessor(self):
